@@ -10,9 +10,13 @@ from typing import Optional, Protocol
 _SUPPORTED_NAMES = (
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
+    "COMMAND_CODE_API_KEY",
+    "KIRO_API_KEY",
+    "TOKENHARBOR_API_KEY",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
+    "ZAI_API_KEY",
     "PATH",
 )
 _BEGIN_MARKER = "__AI_USAGE_ENV_BEGIN__"

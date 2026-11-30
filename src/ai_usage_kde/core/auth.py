@@ -8,6 +8,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -34,7 +35,42 @@ CLAUDE_REFRESH_SCOPES = (
     "user:mcp_servers user:file_upload"
 )
 
+_CLAUDE_LOGIN_KEYS = (
+    "accessToken",
+    "refreshToken",
+    "expiresAt",
+    "subscriptionType",
+    "rateLimitTier",
+    "scopes",
+)
+
 CODEX_KEYRING_SERVICE = "Codex Auth"
+
+
+class SaveResult(str, Enum):
+    """The outcome of writing a refreshed login back to its source."""
+
+    SAVED = "saved"
+    # The stored login moved on since it was read; nothing was written.
+    CHANGED = "changed"
+    # The write itself failed: an unwritable or unreadable store.
+    FAILED = "failed"
+
+    def __bool__(self) -> bool:
+        return self is SaveResult.SAVED
+
+
+def _write_outcome(path: Path, written: bool, expected_text: str) -> SaveResult:
+    """Tell a refused compare-before-write from a failed write."""
+    if written:
+        return SaveResult.SAVED
+    try:
+        current = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return SaveResult.CHANGED
+    except OSError:
+        return SaveResult.FAILED
+    return SaveResult.CHANGED if current != expected_text else SaveResult.FAILED
 
 
 @dataclass(frozen=True)
@@ -217,31 +253,83 @@ class ClaudeAuthStore:
             return credentials
         return self.load(credentials.source.path)
 
-    def save(self, credentials: ClaudeCredentials) -> bool:
-        if (
-            credentials.source is None
-            or credentials.document is None
-            or credentials.raw_text is None
-        ):
-            return False
-        document = copy.deepcopy(credentials.document)
-        oauth = document.setdefault("claudeAiOauth", {})
+    @staticmethod
+    def login_generation(document: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        """The login fields of a credentials document.
+
+        Claude Code keeps more than the login in this document: its MCP
+        server logins live beside it. Only the login decides whether the
+        stored credentials are still the ones a refresh started from.
+        """
+        oauth = document.get("claudeAiOauth") if isinstance(document, dict) else None
         if not isinstance(oauth, dict):
+            return None
+        return {key: oauth.get(key) for key in _CLAUDE_LOGIN_KEYS}
+
+    def is_current(self, credentials: ClaudeCredentials) -> bool:
+        """Whether the stored login is still the one these credentials hold."""
+        if credentials.source is None or credentials.document is None:
+            return True
+        try:
+            text = credentials.source.path.read_text(encoding="utf-8")
+        except OSError:
             return False
+        return self.login_generation(
+            decode_json_with_hex_fallback(text)
+        ) == self.login_generation(credentials.document)
+
+    def save(self, credentials: ClaudeCredentials) -> SaveResult:
+        """Merge a refreshed login into the stored document.
+
+        The document is read again first. When its login changed since these
+        credentials were loaded, nothing is written; everything else in it,
+        such as MCP server logins, is written back untouched.
+        """
+        if credentials.source is None or credentials.document is None:
+            return SaveResult.FAILED
+        path = credentials.source.path
+        try:
+            current_text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return SaveResult.CHANGED
+        except OSError:
+            return SaveResult.FAILED
+        current = decode_json_with_hex_fallback(current_text)
+        if current is None:
+            return SaveResult.FAILED
+        if self.login_generation(current) != self.login_generation(credentials.document):
+            return SaveResult.CHANGED
+        document = copy.deepcopy(current)
+        oauth = document.get("claudeAiOauth")
+        if not isinstance(oauth, dict):
+            return SaveResult.FAILED
         oauth["accessToken"] = credentials.access_token
         oauth["refreshToken"] = credentials.refresh_token
         if credentials.expires_at_ms is not None:
-            oauth["expiresAt"] = credentials.expires_at_ms
+            oauth["expiresAt"] = int(round(credentials.expires_at_ms))
         serialized = json.dumps(document, ensure_ascii=False, separators=(",", ":"))
-        saved = atomic_write_private(
-            credentials.source.path,
-            serialized,
-            expected_text=credentials.raw_text,
+        result = _write_outcome(
+            path,
+            atomic_write_private(path, serialized, expected_text=current_text),
+            current_text,
         )
-        if saved:
+        if result is SaveResult.SAVED:
             credentials.document = document
             credentials.raw_text = serialized
-        return saved
+        return result
+
+    def login_tag(self, path: Optional[Path] = None) -> Optional[str]:
+        """A short tag that changes whenever the stored login file is rewritten.
+
+        It is derived from the file's metadata, never from its contents, so a
+        rate-limit wait can end when someone signs in again.
+        """
+        try:
+            status = (path or self.credentials_path()).stat()
+        except OSError:
+            return None
+        seed = f"{status.st_ino}:{status.st_mtime_ns}:{status.st_size}"
+        return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
 
 
 class CodexAuthStore:
@@ -299,13 +387,13 @@ class CodexAuthStore:
             return self._credentials(raw, source=source) if raw is not None else None
         return credentials
 
-    def save(self, credentials: CodexCredentials) -> bool:
+    def save(self, credentials: CodexCredentials) -> SaveResult:
         if credentials.document is None or credentials.raw_text is None:
-            return False
+            return SaveResult.FAILED
         document = copy.deepcopy(credentials.document)
         tokens = document.setdefault("tokens", {})
         if not isinstance(tokens, dict):
-            return False
+            return SaveResult.FAILED
         tokens["access_token"] = credentials.access_token
         tokens["refresh_token"] = credentials.refresh_token
         tokens["id_token"] = credentials.id_token
@@ -322,24 +410,29 @@ class CodexAuthStore:
 
         source = credentials.source
         if isinstance(source, FileCredentialSource):
-            saved = atomic_write_private(
+            result = _write_outcome(
                 source.path,
-                serialized,
-                expected_text=credentials.raw_text,
+                atomic_write_private(
+                    source.path,
+                    serialized,
+                    expected_text=credentials.raw_text,
+                ),
+                credentials.raw_text,
             )
         elif isinstance(source, SecretToolCredentialSource):
             current = self.secret_store.lookup(source.service, source.username)
-            saved = current == credentials.raw_text and self.secret_store.store(
-                source.service,
-                source.username,
-                serialized,
-            )
+            if current != credentials.raw_text:
+                result = SaveResult.CHANGED
+            elif self.secret_store.store(source.service, source.username, serialized):
+                result = SaveResult.SAVED
+            else:
+                result = SaveResult.FAILED
         else:
-            return False
-        if saved:
+            return SaveResult.FAILED
+        if result is SaveResult.SAVED:
             credentials.document = document
             credentials.raw_text = serialized
-        return saved
+        return result
 
     def needs_refresh(self, credentials: CodexCredentials) -> bool:
         if expiration := jwt_expiration(credentials.access_token):

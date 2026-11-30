@@ -46,7 +46,7 @@ def test_build_snapshot_serializes_color_billing_and_retry_fields():
     assert "credits" not in provider
     assert snapshot["schema_version"] == 2
     assert snapshot["installed_provider_ids"] == ["claude"]
-    assert len(snapshot["catalog"]) == 7
+    assert len(snapshot["catalog"]) == 11
 
 
 def test_collect_snapshot_with_stub_providers():

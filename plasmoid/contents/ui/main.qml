@@ -5,6 +5,7 @@ import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasma5support as Plasma5Support
 import org.kde.kirigami as Kirigami
 import "ProviderCatalog.js" as Catalog
+import "UsageLogic.js" as Logic
 
 PlasmoidItem {
     id: root
@@ -18,197 +19,196 @@ PlasmoidItem {
     property var providerStates: ({})
     property var lastGoodProviders: ({})
     property var cooldownUntil: ({})
+    // Consecutive Claude rate limits; Anthropic keeps its own penalty, so
+    // repeated limits wait progressively longer.
+    property var rateLimitStrikes: ({})
+    // Banked-reset details read at most hourly, held in memory only.
+    property var resetCaches: ({})
+    property var pendingResetDetails: ({})
+    // The stored-login tag a Claude rate-limit wait started with. A new sign-in
+    // changes it and ends the wait, as it starts a fresh budget.
+    property var cooldownTags: ({})
     property bool hasData: false
     property string lastError: ""
     property date lastUpdate: new Date(0)
     property var updateInfo: null
     property string updateError: ""
     property bool updateChecking: false
+    property bool refreshing: false
+    // Countdowns and forecasts are re-evaluated against this clock.
+    property double now: Date.now()
 
+    readonly property string version: "2.1.0"
     readonly property int refreshInterval: normalizedRefresh(
         Plasmoid.configuration.refreshInterval || 300
     )
     readonly property string usageMode:
         Plasmoid.configuration.usageMode === "used" ? "used" : "remaining"
-    readonly property var trackedProviders: configuredList(
-        Plasmoid.configuration.trackedProviders,
-        Catalog.providerIds()
+    readonly property var providerOrder: Logic.normalizedOrder(
+        Logic.parseJson(Plasmoid.configuration.providerOrder, [])
     )
-    readonly property var panelProviders: configuredList(
-        Plasmoid.configuration.panelProviders,
-        ["claude", "codex"]
+    readonly property var trackedProviders: Logic.knownIds(
+        Logic.parseJson(Plasmoid.configuration.trackedProviders, Catalog.providerIds())
     )
-    readonly property var configuredMetrics: configuredObject(
-        Plasmoid.configuration.providerMetrics,
-        {"claude": ["weekly"], "codex": ["weekly"]}
+    readonly property var panelProviders: Logic.knownIds(
+        Logic.parseJson(Plasmoid.configuration.panelProviders, ["claude", "codex"])
     )
-    readonly property var compactGroups: compactProviderGroups()
-    readonly property color normalUsageColor: {
-        var background = Kirigami.Theme.backgroundColor
-        var luminance = background.r * 0.2126
-            + background.g * 0.7152
-            + background.b * 0.0722
-        return luminance < 0.5 ? "#32c7d3" : "#008c95"
+    readonly property var configuredMetrics: {
+        const parsed = Logic.parseJson(Plasmoid.configuration.providerMetrics, null)
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? parsed : {"claude": ["weekly"], "codex": ["weekly"]}
     }
-
-    function configuredList(value, fallback) {
-        try {
-            var parsed = JSON.parse(value || "")
-            if (Array.isArray(parsed))
-                return parsed.filter(function (id) { return Catalog.byId(id) !== null })
-        } catch (error) {
-        }
-        return fallback.slice()
-    }
-
-    function configuredObject(value, fallback) {
-        try {
-            var parsed = JSON.parse(value || "")
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
-                return parsed
-        } catch (error) {
-        }
-        return fallback
-    }
-
-    function normalizedRefresh(value) {
-        var choices = [60, 300, 900, 1800, 3600]
-        var closest = choices[0]
-        for (var index = 1; index < choices.length; index++) {
-            if (Math.abs(choices[index] - value) < Math.abs(closest - value))
-                closest = choices[index]
-        }
-        return closest
-    }
-
-    function selectedMetrics(providerId) {
-        var configured = root.configuredMetrics[providerId]
-        if (!Array.isArray(configured))
-            return []
-        return configured.filter(function (metricId) {
-            return Catalog.metric(providerId, metricId) !== null
-        })
-    }
-
-    function provider(providerId) {
-        return root.providerStates[providerId] || null
-    }
-
-    function windowFor(providerData, metricId) {
-        var windows = providerData && providerData.windows ? providerData.windows : []
-        for (var index = 0; index < windows.length; index++) {
-            if (windows[index].kind === metricId)
-                return windows[index]
-        }
-        return null
-    }
-
-    function metricReading(providerData, metricId) {
-        var window = windowFor(providerData, metricId)
-        if (window) {
-            return {
-                type: "percentage",
-                raw_used: Number(window.used_percent),
-                value: displayedPercent(Number(window.used_percent))
+    readonly property var installedProviderIds: root.snapshot.installed_provider_ids || []
+    readonly property var visibleProviders: {
+        const result = []
+        for (const providerId of root.providerOrder) {
+            if (root.installedProviderIds.indexOf(providerId) >= 0
+                    && root.trackedProviders.indexOf(providerId) >= 0
+                    && root.providerStates[providerId]) {
+                result.push(root.providerStates[providerId])
             }
         }
-        var billing = providerData ? providerData.billing_usage : null
-        if (!billing)
-            return null
-        if (metricId === "extra_usage"
-                && (billing.kind === "bounded_spend"
-                    || billing.kind === "unbounded_spend")) {
-            var amount = Number(billing.used_amount || 0)
-            if (root.usageMode === "remaining" && billing.kind === "bounded_spend")
-                amount = Math.max(Number(billing.limit_amount || 0) - amount, 0)
-            return {
-                type: "money",
-                value: amount,
-                currency: billing.currency_code || "USD"
-            }
-        }
-        if (metricId === "credits" && billing.kind === "flex_credit_balance") {
-            return {
-                type: "credits",
-                value: Number(billing.remaining_credits || 0),
-                usd: Number(billing.usd_value || 0)
-            }
-        }
-        return null
+        return result
     }
-
-    function displayedPercent(rawUsed) {
-        if (root.usageMode === "used")
-            return rawUsed
-        return 100 - Math.max(0, Math.min(100, rawUsed))
-    }
-
-    function formatReading(reading) {
-        if (!reading)
-            return "—"
-        if (reading.type === "percentage")
-            return Math.round(reading.value) + "%"
-        if (reading.type === "money")
-            return "$" + Number(reading.value).toFixed(2)
-        if (reading.type === "credits")
-            return String(Math.round(reading.value))
-        return "—"
-    }
-
-    function barColor(rawUsed) {
-        if (rawUsed >= 85)
-            return Kirigami.Theme.negativeTextColor
-        if (rawUsed >= 60)
-            return Kirigami.Theme.neutralTextColor
-        return root.normalUsageColor
-    }
-
-    function valueColor(rawUsed) {
-        if (rawUsed >= 85)
-            return Kirigami.Theme.negativeTextColor
-        if (rawUsed >= 60)
-            return Kirigami.Theme.neutralTextColor
-        return Kirigami.Theme.textColor
-    }
-
-    function providerIconSource(providerId) {
-        var descriptor = Catalog.byId(providerId)
-        return descriptor
-            ? Qt.resolvedUrl("../images/" + descriptor.icon)
-            : "speedometer"
-    }
-
-    function compactProviderGroups() {
-        var result = []
-        var installed = root.snapshot.installed_provider_ids || []
-        for (var index = 0; index < root.panelProviders.length; index++) {
-            var providerId = root.panelProviders[index]
-            if (installed.indexOf(providerId) < 0)
+    readonly property var compactGroups: {
+        const result = []
+        for (const providerId of root.providerOrder) {
+            if (root.panelProviders.indexOf(providerId) < 0
+                    || root.trackedProviders.indexOf(providerId) < 0
+                    || (root.hasData && root.installedProviderIds.indexOf(providerId) < 0)) {
                 continue
-            var metrics = root.selectedMetrics(providerId)
+            }
+            const metrics = root.selectedMetrics(providerId)
             if (metrics.length === 0)
                 continue
+            const descriptor = Catalog.byId(providerId)
+            const provider = root.providerStates[providerId] || null
             result.push({
                 provider_id: providerId,
-                descriptor: Catalog.byId(providerId),
-                provider: root.provider(providerId),
-                metrics: metrics
+                descriptor: descriptor,
+                provider: provider,
+                stale: !!provider && provider.status === "stale",
+                readings: Logic.panelReadings(
+                    provider,
+                    metrics,
+                    descriptor.default_metric,
+                    root.usageMode,
+                    root.now
+                )
             })
         }
         return result
     }
 
+    function normalizedRefresh(value) {
+        const choices = [60, 300, 900, 1800, 3600]
+        let closest = choices[0]
+        for (const choice of choices) {
+            if (Math.abs(choice - value) < Math.abs(closest - value))
+                closest = choice
+        }
+        return closest
+    }
+
+    function selectedMetrics(providerId) {
+        const configured = root.configuredMetrics[providerId]
+        if (!Array.isArray(configured))
+            return []
+        return configured.filter(metricId => Catalog.metric(providerId, metricId) !== null)
+    }
+
+    function metricTitle(providerId, metricId) {
+        const metric = Catalog.metric(providerId, metricId)
+        return metric ? metric.title : metricId
+    }
+
+    function providerIconSource(providerId) {
+        const descriptor = Catalog.byId(providerId)
+        return descriptor ? Qt.resolvedUrl("../images/" + descriptor.icon) : "speedometer"
+    }
+
+    // MARK: - Presentation shared by the panel, popup, and tooltip
+
+    function barColor(rawUsed) {
+        const severity = Logic.severity(rawUsed)
+        if (severity === "critical")
+            return Kirigami.Theme.negativeTextColor
+        if (severity === "warning")
+            return Kirigami.Theme.neutralTextColor
+        return Kirigami.Theme.highlightColor
+    }
+
+    function valueColor(rawUsed) {
+        const severity = Logic.severity(rawUsed)
+        if (severity === "critical")
+            return Kirigami.Theme.negativeTextColor
+        if (severity === "warning")
+            return Kirigami.Theme.neutralTextColor
+        return Kirigami.Theme.textColor
+    }
+
+    function formatPercent(value, precise) {
+        const rounded = precise ? Math.round(value * 10) / 10 : Math.round(value)
+        const decimals = rounded % 1 === 0 ? 0 : 1
+        return i18nc("@label percentage", "%1%", Number(rounded).toLocaleString(Qt.locale(), "f", decimals))
+    }
+
+    function formatMoney(amount, currency) {
+        return Number(amount || 0).toLocaleCurrencyString(Qt.locale(), Logic.currencySymbol(currency))
+    }
+
+    function formatCount(value) {
+        return Number(value || 0).toLocaleString(Qt.locale(), "f", 0)
+    }
+
+    function countdownText(targetMs) {
+        const parts = Logic.countdown(targetMs, root.now)
+        if (!parts)
+            return ""
+        if (parts.days > 0)
+            return parts.hours > 0
+                ? i18nc("@label duration", "%1d %2h", parts.days, parts.hours)
+                : i18nc("@label duration", "%1d", parts.days)
+        if (parts.hours > 0)
+            return i18nc("@label duration", "%1h %2m", parts.hours, parts.minutes)
+        return i18nc("@label duration", "%1m", parts.minutes)
+    }
+
+    function readingText(reading) {
+        if (!reading)
+            return "—"
+        if (reading.type === "percentage")
+            return root.formatPercent(reading.value, false)
+        if (reading.type === "money")
+            return root.formatMoney(reading.value, reading.currency)
+        if (reading.type === "credits")
+            return root.formatMoney(reading.usd, "USD")
+        if (reading.type === "resets")
+            return i18nc("@label banked usage-limit resets in the panel", "↻%1", reading.value)
+        return "—"
+    }
+
+    function retryText(iso) {
+        const target = Date.parse(iso)
+        if (!isFinite(target))
+            return ""
+        const left = root.countdownText(target)
+        return left ? i18nc("@info", "Retry in %1.", left) : i18nc("@info", "Ready to retry.")
+    }
+
+    // MARK: - Refresh
+
     function activeProviderIds() {
-        var now = Date.now()
-        var installed = root.snapshot.installed_provider_ids || []
-        var knownInstallations = root.hasData
-        var result = []
-        for (var index = 0; index < root.trackedProviders.length; index++) {
-            var providerId = root.trackedProviders[index]
-            if (knownInstallations && installed.indexOf(providerId) < 0)
+        const nowMs = Date.now()
+        const result = []
+        for (const providerId of root.providerOrder) {
+            if (root.trackedProviders.indexOf(providerId) < 0)
                 continue
-            var retry = Number(root.cooldownUntil[providerId] || 0)
-            if (retry > now)
+            if (root.hasData && root.installedProviderIds.indexOf(providerId) < 0)
+                continue
+            // Anthropic budgets the usage endpoint per account, so a cooldown
+            // holds for manual refreshes too.
+            if (Number(root.cooldownUntil[providerId] || 0) > nowMs)
                 continue
             result.push(providerId)
         }
@@ -216,32 +216,81 @@ PlasmoidItem {
     }
 
     function refresh() {
-        var providerIds = activeProviderIds()
-        if (root.hasData && providerIds.length === 0)
-            return
-        usageSource.connectSource(
-            "python3 -m ai_usage_kde --json --providers=" + providerIds.join(",")
+        const providerIds = activeProviderIds()
+        const tagged = root.trackedProviders.indexOf("claude") >= 0 ? ["claude"] : []
+        const waitingForLogin = tagged.some(
+            providerId => Number(root.cooldownUntil[providerId] || 0) > Date.now()
         )
+        if (root.hasData && providerIds.length === 0 && !waitingForLogin)
+            return
+        const details = Logic.dueResetDetails(
+            providerIds,
+            root.resetCaches,
+            root.providerStates,
+            Date.now()
+        )
+        let command = "python3 -m ai_usage_kde --json --providers=" + providerIds.join(",")
+        if (details.length > 0)
+            command += " --reset-details=" + details.join(",")
+        if (tagged.length > 0)
+            command += " --login-tags=" + tagged.join(",")
+        const pending = Object.assign({}, root.pendingResetDetails)
+        pending[command] = details
+        root.pendingResetDetails = pending
+        root.refreshing = true
+        usageSource.connectSource(command)
     }
 
-    function applySnapshot(payload) {
+    function applySnapshot(payload, requestedDetails) {
         if (!payload || payload.schema_version !== 2)
             throw new Error("Unsupported helper schema")
-        var states = Object.assign({}, root.providerStates)
-        var goods = Object.assign({}, root.lastGoodProviders)
-        var cooldowns = Object.assign({}, root.cooldownUntil)
-        var results = payload.providers || []
-        for (var index = 0; index < results.length; index++) {
-            var current = results[index]
-            var providerId = current.provider_id
+        const nowMs = Date.now()
+        const states = Object.assign({}, root.providerStates)
+        const goods = Object.assign({}, root.lastGoodProviders)
+        const cooldowns = Object.assign({}, root.cooldownUntil)
+        const strikes = Object.assign({}, root.rateLimitStrikes)
+        const caches = Object.assign({}, root.resetCaches)
+        const cooldownTags = Object.assign({}, root.cooldownTags)
+        const tags = payload.login_tags || {}
+
+        for (const result of payload.providers || []) {
+            const current = Object.assign({}, result)
+            const providerId = current.provider_id
+            caches[providerId] = Logic.updatedResetCache(
+                providerId,
+                caches[providerId],
+                current,
+                requestedDetails.indexOf(providerId) >= 0,
+                nowMs
+            )
             if (current.status === "ok") {
+                current.resets = Logic.resolvedResets(providerId, current, caches[providerId])
+                const metrics = (current.available_metrics || []).slice()
+                if (current.resets && metrics.indexOf("resets") < 0)
+                    metrics.push("resets")
+                current.available_metrics = metrics
                 current.stale = false
                 states[providerId] = current
                 goods[providerId] = current
                 delete cooldowns[providerId]
+                delete strikes[providerId]
+                delete cooldownTags[providerId]
                 continue
             }
-            var preserves = current.failure_kind === "transient"
+            if (current.failure_kind === "rate_limited") {
+                let retry = Date.parse(current.retry_at)
+                if (!isFinite(retry))
+                    retry = nowMs + 5 * 60 * 1000
+                if (providerId === "claude") {
+                    strikes[providerId] = (strikes[providerId] || 0) + 1
+                    retry = Math.max(retry, nowMs + Logic.backoffMs(strikes[providerId]))
+                }
+                cooldowns[providerId] = retry
+                current.retry_at = new Date(retry).toISOString()
+                if (tags[providerId])
+                    cooldownTags[providerId] = tags[providerId]
+            }
+            const preserves = current.failure_kind === "transient"
                 || current.failure_kind === "rate_limited"
                 || current.failure_kind === "invalid_response"
             if (preserves && goods[providerId]) {
@@ -258,52 +307,31 @@ PlasmoidItem {
                 if (!preserves)
                     delete goods[providerId]
             }
-            if (current.failure_kind === "rate_limited" && current.retry_at)
-                cooldowns[providerId] = new Date(current.retry_at).getTime()
         }
 
-        var installed = payload.installed_provider_ids || []
-        var visible = []
-        var catalog = payload.catalog && payload.catalog.length
-            ? payload.catalog : Catalog.providers
-        for (var catalogIndex = 0; catalogIndex < catalog.length; catalogIndex++) {
-            var descriptor = catalog[catalogIndex]
-            if (installed.indexOf(descriptor.provider_id) >= 0
-                    && root.trackedProviders.indexOf(descriptor.provider_id) >= 0
-                    && states[descriptor.provider_id]) {
-                visible.push(states[descriptor.provider_id])
-            }
-        }
+        const waits = Logic.cooldownsAfterLoginChanges(cooldowns, cooldownTags, tags, nowMs)
+        for (const providerId of waits.lifted)
+            delete strikes[providerId]
+
         root.providerStates = states
         root.lastGoodProviders = goods
-        root.cooldownUntil = cooldowns
+        root.cooldownUntil = waits.cooldowns
+        root.rateLimitStrikes = strikes
+        root.cooldownTags = waits.cooldownTags
+        root.resetCaches = caches
         root.snapshot = {
             schema_version: 2,
             generated_at: payload.generated_at,
-            catalog: catalog,
-            installed_provider_ids: installed,
-            providers: visible
+            catalog: payload.catalog && payload.catalog.length ? payload.catalog : Catalog.providers,
+            installed_provider_ids: payload.installed_provider_ids || [],
+            providers: payload.providers || []
         }
         root.hasData = true
         root.lastError = ""
         root.lastUpdate = new Date()
-    }
-
-    function rebuildVisibleProviders() {
-        if (!root.hasData)
-            return
-        var installed = root.snapshot.installed_provider_ids || []
-        var catalog = root.snapshot.catalog || Catalog.providers
-        var visible = []
-        for (var index = 0; index < catalog.length; index++) {
-            var providerId = catalog[index].provider_id
-            if (installed.indexOf(providerId) >= 0
-                    && root.trackedProviders.indexOf(providerId) >= 0
-                    && root.providerStates[providerId]) {
-                visible.push(root.providerStates[providerId])
-            }
-        }
-        root.snapshot = Object.assign({}, root.snapshot, {providers: visible})
+        root.now = Date.now()
+        if (waits.lifted.length > 0)
+            Qt.callLater(root.refresh)
     }
 
     function setUsageMode(mode) {
@@ -317,10 +345,23 @@ PlasmoidItem {
     }
 
     function openUpdate() {
-        var url = root.updateInfo && root.updateInfo.release_url
+        const url = root.updateInfo && root.updateInfo.release_url
             ? root.updateInfo.release_url
             : "https://github.com/burakgon/ai-usage-kde-widget/releases"
         Qt.openUrlExternally(url)
+    }
+
+    function migrateConfiguration() {
+        const version = Number(Plasmoid.configuration.configSchemaVersion || 2)
+        if (version >= 3)
+            return
+        const stored = Logic.parseJson(Plasmoid.configuration.trackedProviders, null)
+        if (Array.isArray(stored)) {
+            const migrated = Logic.migratedTracked(stored, version)
+            if (JSON.stringify(migrated) !== JSON.stringify(stored))
+                Plasmoid.configuration.trackedProviders = JSON.stringify(migrated)
+        }
+        Plasmoid.configuration.configSchemaVersion = 3
     }
 
     Plasma5Support.DataSource {
@@ -329,19 +370,24 @@ PlasmoidItem {
         connectedSources: []
         onNewData: (source, data) => {
             usageSource.disconnectSource(source)
-            var code = data["exit code"]
-            var output = (data["stdout"] || "").toString()
+            const pending = Object.assign({}, root.pendingResetDetails)
+            const requested = pending[source] || []
+            delete pending[source]
+            root.pendingResetDetails = pending
+            root.refreshing = usageSource.connectedSources.length > 0
+            const code = data["exit code"]
+            const output = (data["stdout"] || "").toString()
             if (code === 0 && output.trim().length > 0) {
                 try {
-                    root.applySnapshot(JSON.parse(output))
+                    root.applySnapshot(JSON.parse(output), requested)
                 } catch (error) {
-                    root.lastError = i18n("Could not parse helper output")
+                    root.lastError = i18n("Could not read the helper's output.")
                 }
             } else {
-                var errorText = (data["stderr"] || "").toString().trim()
+                const errorText = (data["stderr"] || "").toString().trim()
                 root.lastError = errorText.length > 0
                     ? errorText.split("\n").pop()
-                    : i18n("Helper exited with code %1", code)
+                    : i18n("The helper exited with code %1.", code)
             }
         }
     }
@@ -354,12 +400,12 @@ PlasmoidItem {
             updateSource.disconnectSource(source)
             root.updateChecking = false
             try {
-                var payload = JSON.parse((data["stdout"] || "").toString())
+                const payload = JSON.parse((data["stdout"] || "").toString())
                 root.updateInfo = payload.update || null
                 root.updateError = root.updateInfo && root.updateInfo.error
                     ? root.updateInfo.error : ""
             } catch (error) {
-                root.updateError = i18n("Could not check for updates")
+                root.updateError = i18n("Could not check for updates.")
             }
         }
     }
@@ -373,11 +419,34 @@ PlasmoidItem {
     }
 
     Timer {
+        interval: 30 * 1000
+        running: true
+        repeat: true
+        onTriggered: root.now = Date.now()
+    }
+
+    Timer {
         interval: 24 * 60 * 60 * 1000
         running: true
         repeat: true
         triggeredOnStart: true
         onTriggered: root.checkForUpdates()
+    }
+
+    // Shares these readings with the widget's settings page, in memory only, so
+    // the page never starts a second helper that could race this one or skip
+    // a rate-limit wait. Triggering it refreshes.
+    PlasmaCore.Action {
+        id: statusChannel
+        text: i18n("Refresh Now")
+        visible: false
+        property string summary: JSON.stringify({
+            loaded: root.hasData,
+            refreshing: root.refreshing,
+            installed: root.installedProviderIds,
+            states: root.providerStates
+        })
+        onTriggered: root.refresh()
     }
 
     Timer {
@@ -388,21 +457,22 @@ PlasmoidItem {
     }
 
     Component.onCompleted: {
+        Plasmoid.setInternalAction("aiUsageStatus", statusChannel)
+        root.migrateConfiguration()
         if (Plasmoid.configuration.refreshInterval !== root.refreshInterval)
             Plasmoid.configuration.refreshInterval = root.refreshInterval
-        if (Plasmoid.configuration.configSchemaVersion !== 2)
-            Plasmoid.configuration.configSchemaVersion = 2
         if (!Plasmoid.configuration.initialSetupComplete) {
             Plasmoid.configuration.initialSetupComplete = true
             firstRunSettingsTimer.start()
         }
     }
 
-    onTrackedProvidersChanged: {
-        root.rebuildVisibleProviders()
-        root.refresh()
+    onTrackedProvidersChanged: root.refresh()
+    onExpandedChanged: {
+        root.now = Date.now()
+        if (root.expanded)
+            root.refresh()
     }
-    onExpandedChanged: if (root.expanded) root.refresh()
 
     Plasmoid.icon: "speedometer"
     Plasmoid.busy: !root.hasData && root.lastError === ""
@@ -414,17 +484,20 @@ PlasmoidItem {
             return i18n("Loading…")
         if (root.compactGroups.length === 0)
             return i18n("No panel metrics selected.")
-        var lines = []
-        for (var groupIndex = 0; groupIndex < root.compactGroups.length; groupIndex++) {
-            var group = root.compactGroups[groupIndex]
-            var values = []
-            for (var metricIndex = 0; metricIndex < group.metrics.length; metricIndex++) {
-                var metricId = group.metrics[metricIndex]
-                var metric = Catalog.metric(group.provider_id, metricId)
-                values.push(metric.title + " "
-                    + root.formatReading(root.metricReading(group.provider, metricId)))
-            }
-            lines.push(group.descriptor.display_name + ": " + values.join(" · "))
+        const lines = []
+        for (const group of root.compactGroups) {
+            const values = group.readings.map(reading => {
+                let text = root.metricTitle(group.provider_id, reading.metric)
+                    + " " + root.readingText(reading)
+                if (reading.atRisk)
+                    text += " " + i18nc("@info:tooltip", "(runs out before it resets)")
+                return text
+            })
+            let line = group.descriptor.display_name + ": "
+                + (values.length > 0 ? values.join(" · ") : "—")
+            if (group.stale)
+                line += " " + i18nc("@info:tooltip", "(last reading)")
+            lines.push(line)
         }
         return lines.join("\n")
     }
@@ -434,13 +507,13 @@ PlasmoidItem {
 
     Plasmoid.contextualActions: [
         PlasmaCore.Action {
-            text: i18n("Refresh now")
+            text: i18n("Refresh Now")
             icon.name: "view-refresh"
             onTriggered: root.refresh()
         },
         PlasmaCore.Action {
-            visible: root.updateInfo && root.updateInfo.update_available
-            text: i18n("Update available")
+            visible: !!root.updateInfo && root.updateInfo.update_available
+            text: i18n("Update Available…")
             icon.name: "software-update-available"
             onTriggered: root.openUpdate()
         }

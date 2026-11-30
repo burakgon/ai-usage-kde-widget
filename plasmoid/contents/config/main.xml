@@ -6,13 +6,16 @@
     <kcfgfile name=""/>
     <group name="General">
         <entry name="trackedProviders" type="String">
-            <default>["claude","codex","cursor","antigravity","copilot","devin","grok"]</default>
+            <default>["claude","codex","cursor","antigravity","copilot","devin","grok","kiro","zai","commandcode","tokenharbor"]</default>
         </entry>
         <entry name="panelProviders" type="String">
             <default>["claude","codex"]</default>
         </entry>
         <entry name="providerMetrics" type="String">
             <default>{"claude":["weekly"],"codex":["weekly"]}</default>
+        </entry>
+        <entry name="providerOrder" type="String">
+            <default>[]</default>
         </entry>
         <entry name="usageMode" type="String">
             <default>remaining</default>

@@ -51,4 +51,4 @@ if [ "$restart_plasma" = true ]; then
     fi
 fi
 
-echo "AI Usage 2.0.0 installed."
+echo "AI Usage 2.1.0 installed."

@@ -16,6 +16,7 @@ from ai_usage_kde.providers.antigravity import (
     AntigravityCredentials,
     AntigravityOAuthClientStore,
     AntigravityProvider,
+    map_summary,
 )
 from ai_usage_kde.providers.copilot import CopilotAuthStore, CopilotProvider
 from ai_usage_kde.providers.cursor import (
@@ -73,9 +74,9 @@ def test_cursor_sqlite_auth_and_compare_and_swap(tmp_path):
     credentials = store.load()
     assert credentials.access_token == "old-access"
     assert credentials.refresh_token == "refresh-token"
-    assert store.save_access_token(credentials, "new-access")
+    assert store.save_editor_access_token(credentials, "new-access")
     assert SQLiteStateStore().read(path, ACCESS_KEY) == "new-access"
-    assert not store.save_access_token(credentials, "must-not-overwrite")
+    assert not store.save_editor_access_token(credentials, "must-not-overwrite")
 
 
 def test_cursor_mapper_matches_total_auto_api_and_plan():
@@ -169,7 +170,7 @@ def test_antigravity_refresh_uses_installed_oauth_client(tmp_path):
         now=lambda: NOW,
     )
 
-    assert provider._refresh("refresh-token") == "fresh-access"
+    assert provider._refreshed_token("refresh-token") == ("fresh-access", None)
     assert ("client_id", client_id) in calls[0][1]
     assert ("client_secret", client_secret) in calls[0][1]
 
@@ -187,7 +188,7 @@ def test_antigravity_summary_maps_four_quota_buckets():
             }]
         }
     })
-    mapped = AntigravityProvider._map_summary(summary, "Pro", NOW)
+    mapped = map_summary([summary.json()], "Pro", NOW)
     assert mapped.plan == "Pro"
     assert {item.kind: item.used_percent for item in mapped.windows} == {
         "session": 30,
@@ -273,13 +274,15 @@ def test_grok_source_aware_save_and_weekly_mapper(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "auth_path", lambda: path)
     credentials = store.load_candidates()[0]
     credentials.entry["key"] = "rotated"
-    assert store.save(credentials)
+    assert store.save(credentials) is None
     assert os.stat(path).st_mode & 0o777 == 0o600
+    assert json.loads(path.read_text())["user::client-id"]["key"] == "rotated"
 
     stale = store.load_candidates()[0]
     path.write_text('{"concurrent":{"key":"cli-won"}}')
     stale.entry["key"] = "must-not-win"
-    assert not store.save(stale)
+    assert store.save(stale) is not None
+    assert json.loads(path.read_text()) == {"concurrent": {"key": "cli-won"}}
 
     mapped = GrokProvider.map(
         response({
