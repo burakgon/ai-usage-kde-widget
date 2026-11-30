@@ -58,10 +58,15 @@ def test_detects_executables_and_installation_indicators(tmp_path):
     codex_home = tmp_path / "codex-home"
     codex_home.mkdir()
 
-    installed = detect_installed_providers(_Environment({
-        "PATH": str(bin_dir),
-        "CODEX_HOME": str(codex_home),
-    }))
+    exists_in_test = lambda path: path.exists() and tmp_path in path.parents
+    installed = detect_installed_providers(
+        _Environment({
+            "PATH": str(bin_dir),
+            "CODEX_HOME": str(codex_home),
+        }),
+        exists=exists_in_test,
+        credential_detector=lambda *args: False,
+    )
     assert installed == {"claude", "codex"}
 
 
@@ -95,6 +100,7 @@ def test_detects_executable_from_login_shell_path(tmp_path):
     assert detect_installed_providers(
         environment,
         exists=exists_in_test,
+        credential_detector=lambda *args: False,
     ) == {"claude"}
 
 
@@ -108,7 +114,11 @@ def test_non_executable_file_does_not_count_as_cli(tmp_path):
         "CODEX_HOME": str(tmp_path / "missing-codex"),
     })
     exists_in_test = lambda path: path.exists() and tmp_path in path.parents
-    assert detect_installed_providers(environment, exists=exists_in_test) == set()
+    assert detect_installed_providers(
+        environment,
+        exists=exists_in_test,
+        credential_detector=lambda *args: False,
+    ) == set()
 
 
 def test_custom_claude_directory_is_an_installation_indicator(tmp_path):
@@ -119,7 +129,11 @@ def test_custom_claude_directory_is_an_installation_indicator(tmp_path):
         "CLAUDE_CONFIG_DIR": str(config_dir),
     })
     exists_in_test = lambda path: path.exists() and tmp_path in path.parents
-    assert detect_installed_providers(environment, exists=exists_in_test) == {"claude"}
+    assert detect_installed_providers(
+        environment,
+        exists=exists_in_test,
+        credential_detector=lambda *args: False,
+    ) == {"claude"}
 
 
 def test_detects_all_reference_cli_names_in_catalog_order(tmp_path):
@@ -133,11 +147,53 @@ def test_detects_all_reference_cli_names_in_catalog_order(tmp_path):
         "github-copilot",
         "devin",
         "grok",
+        "kiro-cli",
+        "commandcode",
     ):
         executable = bin_dir / name
         executable.write_text("#!/bin/sh\n", encoding="utf-8")
         executable.chmod(0o755)
-    installed = detect_installed_providers(_Environment({"PATH": str(bin_dir)}))
+    installed = detect_installed_providers(
+        _Environment({"PATH": str(bin_dir)}),
+        exists=lambda path: False,
+        credential_detector=lambda *args: False,
+    )
     assert installed == {
-        "claude", "codex", "cursor", "antigravity", "copilot", "devin", "grok"
+        "claude", "codex", "cursor", "antigravity", "copilot", "devin", "grok",
+        "kiro", "commandcode",
     }
+
+
+def test_github_cli_login_counts_as_copilot_installation(tmp_path):
+    hosts = tmp_path / ".config/gh/hosts.yml"
+    hosts.parent.mkdir(parents=True)
+    hosts.write_text("github.com:\n    user: octocat\n", encoding="utf-8")
+
+    def exists(path):
+        text = str(path)
+        if text.startswith("~"):
+            return False
+        return path.exists()
+
+    installed = detect_installed_providers(
+        _Environment({"PATH": ""}),
+        exists=lambda path: str(path).endswith("/.config/gh/hosts.yml") and hosts.exists(),
+        credential_detector=lambda *args: False,
+    )
+    assert installed == {"copilot"}
+
+
+def test_credential_detected_providers_need_a_key(tmp_path):
+    seen = []
+
+    def detector(provider_id, environment):
+        seen.append(provider_id)
+        return provider_id == "zai"
+
+    installed = detect_installed_providers(
+        _Environment({"PATH": ""}),
+        exists=lambda path: False,
+        credential_detector=detector,
+    )
+    assert installed == {"zai"}
+    assert seen == ["zai", "tokenharbor"]

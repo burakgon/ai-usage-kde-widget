@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 from . import __version__
 from .core.catalog import PROVIDER_IDS
-from .core.snapshot import catalog_snapshot, collect_snapshot
+from .core.snapshot import RESET_DETAIL_PROVIDERS, catalog_snapshot, collect_snapshot
 from .core.update import check_for_update
 
 
@@ -22,6 +22,14 @@ def parser() -> argparse.ArgumentParser:
         help="Comma-separated tracked provider IDs.",
     )
     result.add_argument(
+        "--reset-details",
+        metavar="IDS",
+        help=(
+            "Comma-separated providers whose banked-reset details may be read "
+            "this time (claude, codex). The widget asks at most hourly."
+        ),
+    )
+    result.add_argument(
         "--catalog",
         action="store_true",
         help="Print the provider catalog without reading credentials or using the network.",
@@ -35,11 +43,15 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
-def _provider_ids(value: str | None, argument_parser: argparse.ArgumentParser):
+def _provider_ids(
+    value: str | None,
+    argument_parser: argparse.ArgumentParser,
+    supported=PROVIDER_IDS,
+):
     if value is None:
         return None
     ids = [item.strip() for item in value.split(",") if item.strip()]
-    invalid = [item for item in ids if item not in PROVIDER_IDS]
+    invalid = [item for item in ids if item not in supported]
     if invalid:
         argument_parser.error(f"unsupported provider(s): {', '.join(invalid)}")
     return list(dict.fromkeys(ids))
@@ -58,6 +70,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         payload = collect_snapshot(
             provider_ids=_provider_ids(args.providers, argument_parser),
+            reset_details=_provider_ids(
+                args.reset_details,
+                argument_parser,
+                RESET_DETAIL_PROVIDERS,
+            ) or (),
         )
     print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     return 0

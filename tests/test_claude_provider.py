@@ -47,7 +47,7 @@ def test_claude_fetch_maps_current_windows_plan_and_billing():
     usage = provider.fetch()
 
     assert usage.status == ProviderStatus.OK
-    assert usage.plan == "Max 20x"
+    assert usage.plan == "Ultra"
     assert {window.kind: window.used_percent for window in usage.windows} == {
         "session": 42,
         "weekly": 18,
@@ -78,7 +78,7 @@ def test_claude_fetch_sets_required_headers():
     assert captured["url"] == USAGE_URL
     assert captured["headers"]["Authorization"] == "Bearer acc-123"
     assert captured["headers"]["anthropic-beta"] == "oauth-2025-04-20"
-    assert captured["headers"]["User-Agent"] == "claude-code/2.1.69"
+    assert captured["headers"]["User-Agent"] == "claude-cli/2.1.318 (external, cli)"
 
 
 def test_claude_rejects_known_missing_profile_scope_without_network():

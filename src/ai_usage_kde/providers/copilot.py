@@ -9,7 +9,16 @@ from ..core.auth import SecretToolStore
 from ..core.environment import LoginShellEnvironment
 from ..core.http import HttpResponse, http_get
 from ..core.model import FailureKind, ProviderStatus, ProviderUsage, UsageWindow
-from ..core.parsing import non_empty, number, provider_datetime, retry_datetime, title_case_identifier, unwrap_go_keyring
+from ..core.parsing import (
+    capped_retry_at,
+    month_start,
+    non_empty,
+    number,
+    provider_datetime,
+    retry_datetime,
+    title_case_identifier,
+    unwrap_go_keyring,
+)
 from .base import errored, rate_limited, unauthenticated
 
 
@@ -129,18 +138,44 @@ class CopilotProvider:
                 "GitHub Copilot could not be reached.",
                 FailureKind.TRANSIENT,
             )
+        if self.is_rate_limited(response):
+            return rate_limited(
+                PROVIDER_ID, DISPLAY, ICON,
+                "GitHub Copilot is rate limited. Try again later.",
+                self.retry_at(response, self._utc_now()),
+            )
         if response.status in (401, 403):
             return unauthenticated(
                 PROVIDER_ID, DISPLAY, ICON,
                 "GitHub token expired. Run `gh auth login` again.",
             )
-        if response.status == 429:
-            return rate_limited(
+        if response.status == 404:
+            return unauthenticated(
                 PROVIDER_ID, DISPLAY, ICON,
-                "GitHub Copilot is rate limited. Try again later.",
-                retry_datetime(response.header("retry-after"), self._utc_now()),
+                "This GitHub account has no Copilot access.",
             )
         return self.map(response, self._utc_now())
+
+    @staticmethod
+    def is_rate_limited(response: HttpResponse) -> bool:
+        """GitHub reports its rate limits as `429`, or as `403` with an
+        exhausted `x-ratelimit-remaining` or a `Retry-After`. Neither means
+        the token was rejected."""
+        return response.status == 429 or (
+            response.status == 403
+            and (
+                (response.header("x-ratelimit-remaining") or "").strip() == "0"
+                or response.header("retry-after") is not None
+            )
+        )
+
+    @staticmethod
+    def retry_at(response: HttpResponse, now: datetime) -> datetime:
+        if response.header("retry-after") is None:
+            reset = number(response.header("x-ratelimit-reset"))
+            if reset is not None:
+                return capped_retry_at(reset, now)
+        return retry_datetime(response.header("retry-after"), now)
 
     @staticmethod
     def map(response: HttpResponse, now: datetime) -> ProviderUsage:
@@ -193,6 +228,7 @@ class CopilotProvider:
                         kind,
                         min(max(((total - remaining) / total) * 100, 0), 100),
                         reset,
+                        month_start(reset),
                     ))
         if not windows and body.get("token_based_billing") is not True:
             return errored(
@@ -236,7 +272,7 @@ class CopilotProvider:
             used = 100 - (remaining / entitlement) * 100
         else:
             return None
-        return UsageWindow(caption, kind, min(max(used, 0), 100), reset)
+        return UsageWindow(caption, kind, min(max(used, 0), 100), reset, month_start(reset))
 
     def _utc_now(self) -> datetime:
         value = self._now()

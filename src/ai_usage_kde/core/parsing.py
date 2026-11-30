@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import calendar
+import hashlib
 import json
 import math
 import re
@@ -74,21 +76,56 @@ def provider_datetime(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+# A provider's Retry-After is honored up to an hour; a longer wait is cut to
+# an hour so a bad header cannot silence a provider for days.
+MAXIMUM_RETRY_DELAY = timedelta(hours=1)
+DEFAULT_RETRY_DELAY = timedelta(minutes=5)
+
+
 def retry_datetime(value: Optional[str], now: datetime) -> datetime:
-    if value:
-        cleaned = value.strip()
+    cleaned = value.strip() if isinstance(value, str) else ""
+    if not cleaned:
+        return now + DEFAULT_RETRY_DELAY
+    delay: Optional[timedelta] = None
+    try:
+        seconds = float(cleaned)
+        if math.isfinite(seconds):
+            delay = timedelta(seconds=seconds)
+    except (ValueError, OverflowError):
         try:
-            seconds = max(float(cleaned), 0)
-            return now + timedelta(seconds=seconds)
-        except ValueError:
-            try:
-                parsed = parsedate_to_datetime(cleaned)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                return parsed.astimezone(timezone.utc)
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return now + timedelta(minutes=5)
+            parsed = parsedate_to_datetime(cleaned)
+        except (TypeError, ValueError, OverflowError, IndexError):
+            parsed = None
+        if parsed is not None:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            delay = parsed.astimezone(timezone.utc) - now
+    if delay is None:
+        return now + DEFAULT_RETRY_DELAY
+    return now + min(max(delay, timedelta(0)), MAXIMUM_RETRY_DELAY)
+
+
+def capped_retry_at(reset_epoch: Optional[float], now: datetime) -> datetime:
+    """A rate-limit reset given as epoch seconds, waited for at most an hour."""
+    if reset_epoch is None:
+        return now + DEFAULT_RETRY_DELAY
+    delay = timedelta(seconds=max(reset_epoch - now.timestamp(), 0))
+    return now + min(delay, MAXIMUM_RETRY_DELAY)
+
+
+def window_start(reset: Optional[datetime], length: timedelta) -> Optional[datetime]:
+    """When a window of a known length began, counted back from its reset."""
+    return reset - length if reset is not None else None
+
+
+def month_start(reset: Optional[datetime]) -> Optional[datetime]:
+    """The start of a monthly billing cycle: one calendar month before its reset, in UTC."""
+    if reset is None:
+        return None
+    value = reset.astimezone(timezone.utc)
+    year, month = (value.year, value.month - 1) if value.month > 1 else (value.year - 1, 12)
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return value.replace(year=year, month=month, day=day)
 
 
 def jwt_expiration(token: str) -> Optional[datetime]:
@@ -139,3 +176,21 @@ def title_case_identifier(value: str) -> str:
 
 def cents_to_dollars(cents: float) -> float:
     return math.floor(cents + 0.5) / 100
+
+
+def clamp_percent(value: float) -> float:
+    return min(max(value, 0.0), 100.0)
+
+
+def account_tag(value: Optional[str]) -> str:
+    """A short one-way tag that tells accounts apart without naming them."""
+    return hashlib.sha256((value or "").encode("utf-8")).hexdigest()[:12]
+
+
+def iso_z(value: datetime) -> str:
+    """ISO-8601 in UTC with a ``Z`` suffix, the form the CLIs write."""
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )

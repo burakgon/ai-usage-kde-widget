@@ -13,11 +13,21 @@ def test_catalog_has_reference_order_defaults_and_metrics():
     catalog = catalog_json()
     assert tuple(item["provider_id"] for item in catalog) == PROVIDER_IDS
     assert PROVIDER_IDS == (
-        "claude", "codex", "cursor", "antigravity", "copilot", "devin", "grok"
+        "claude", "codex", "cursor", "antigravity", "copilot", "devin", "grok",
+        "kiro", "zai", "commandcode", "tokenharbor",
     )
     assert catalog[0]["default_metric"] == "weekly"
     assert catalog[2]["default_metric"] == "total_usage"
     assert catalog[4]["default_metric"] == "credits"
+    assert catalog[7]["default_metric"] == "credits"
+    assert catalog[8]["detected_by_credential"] is True
+    assert catalog[10]["detected_by_credential"] is True
+    claude_metrics = [metric["id"] for metric in catalog[0]["metrics"]]
+    assert claude_metrics[-1] == "resets"
+    antigravity_metrics = [metric["id"] for metric in catalog[3]["metrics"]]
+    assert antigravity_metrics == [
+        "session", "weekly", "argon_weekly", "claude_pool", "claude_pool_weekly",
+    ]
 
 
 def test_cli_provider_filter_is_forwarded(monkeypatch, capsys):
@@ -33,6 +43,21 @@ def test_cli_provider_filter_is_forwarded(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["schema_version"] == 2
 
 
+def test_cli_reset_details_are_limited_to_providers_with_details(monkeypatch, capsys):
+    captured = {}
+
+    def collect(**kwargs):
+        captured.update(kwargs)
+        return {"schema_version": 2, "providers": []}
+
+    monkeypatch.setattr(cli, "collect_snapshot", collect)
+    assert cli.main(["--providers=claude", "--reset-details=codex,claude"]) == 0
+    assert captured["reset_details"] == ["codex", "claude"]
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        cli.main(["--reset-details=cursor"])
+
+
 def test_cli_catalog_does_not_collect_provider_usage(monkeypatch, capsys):
     monkeypatch.setattr(
         cli,
@@ -42,7 +67,7 @@ def test_cli_catalog_does_not_collect_provider_usage(monkeypatch, capsys):
     assert cli.main(["--catalog"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["schema_version"] == 2
-    assert len(payload["catalog"]) == 7
+    assert len(payload["catalog"]) == len(PROVIDER_IDS)
     assert payload["providers"] == []
 
 

@@ -34,8 +34,12 @@ METRICS = {
         MetricDescriptor("completions", "Completions", "Co"),
         MetricDescriptor("claude_pool", "Claude", "Cl"),
         MetricDescriptor("claude_pool_weekly", "Claude Weekly", "ClW"),
+        MetricDescriptor("argon_weekly", "Argon Weekly", "ArW"),
+        MetricDescriptor("web_searches", "Web Searches", "WS"),
+        MetricDescriptor("free_trial", "Free Trial", "FT"),
         MetricDescriptor("extra_usage", "Extra Usage", "E"),
         MetricDescriptor("credits", "Credits", "C"),
+        MetricDescriptor("resets", "Resets", "R"),
     )
 }
 
@@ -49,6 +53,9 @@ class ProviderCatalogEntry:
     supported_metrics: tuple[str, ...]
     default_metric: str
     color: str
+    # A provider with no app or CLI of its own counts as installed while
+    # another local tool holds a credential for it.
+    detected_by_credential: bool = False
 
     @property
     def icon(self) -> str:
@@ -61,6 +68,7 @@ class ProviderCatalogEntry:
             "icon": self.icon,
             "executable_names": list(self.executable_names),
             "installation_indicators": list(self.installation_indicators),
+            "detected_by_credential": self.detected_by_credential,
             "default_metric": self.default_metric,
             "color": self.color,
             "metrics": [METRICS[metric].as_dict() for metric in self.supported_metrics],
@@ -71,30 +79,34 @@ PROVIDER_CATALOG = (
     ProviderCatalogEntry(
         "claude", "Claude Code", ("claude",),
         ("~/.claude", "~/.config/claude"),
-        ("session", "weekly", "sonnet", "fable", "extra_usage"),
+        ("session", "weekly", "sonnet", "fable", "extra_usage", "resets"),
         "weekly", "#d97757",
     ),
     ProviderCatalogEntry(
         "codex", "Codex", ("codex",),
         ("~/.codex", "~/.config/codex"),
-        ("session", "weekly", "spark", "spark_weekly", "credits"),
+        ("session", "weekly", "spark", "spark_weekly", "credits", "resets"),
         "weekly", "#10a37f",
     ),
     ProviderCatalogEntry(
         "cursor", "Cursor", ("cursor", "cursor-agent"),
-        ("~/.cursor", "~/.config/Cursor"),
-        ("total_usage", "auto_usage", "api_usage"),
+        ("~/.cursor", "~/.config/Cursor", "~/.config/cursor/auth.json"),
+        ("total_usage", "auto_usage", "api_usage", "extra_usage"),
         "total_usage", "#5b5bd6",
     ),
     ProviderCatalogEntry(
         "antigravity", "Antigravity", ("antigravity", "agy", "agy-ide"),
         ("~/.config/Antigravity", "~/.antigravity"),
-        ("session", "weekly", "claude_pool", "claude_pool_weekly"),
+        ("session", "weekly", "argon_weekly", "claude_pool", "claude_pool_weekly"),
         "weekly", "#4285f4",
     ),
     ProviderCatalogEntry(
         "copilot", "GitHub Copilot", ("copilot", "github-copilot"),
-        ("~/.config/github-copilot/apps.json", "~/.config/github-copilot/hosts.json"),
+        (
+            "~/.config/github-copilot/apps.json",
+            "~/.config/github-copilot/hosts.json",
+            "~/.config/gh/hosts.yml",
+        ),
         ("credits", "chat", "completions"),
         "credits", "#8957e5",
     ),
@@ -109,6 +121,38 @@ PROVIDER_CATALOG = (
         ("~/.grok",),
         ("weekly",),
         "weekly", "#111111",
+    ),
+    ProviderCatalogEntry(
+        "kiro", "Kiro", ("kiro", "kiro-cli"),
+        (
+            "~/.aws/sso/cache/kiro-auth-token.json",
+            "~/.aws/sso/cache/kiro-auth-token-cli.json",
+            "~/.kiro",
+            "~/.config/Kiro",
+            "~/.local/bin/kiro-cli",
+        ),
+        ("credits", "free_trial", "extra_usage"),
+        "credits", "#9046ff",
+    ),
+    ProviderCatalogEntry(
+        "zai", "Z.ai", (),
+        (),
+        ("session", "daily", "weekly", "web_searches"),
+        "weekly", "#2563eb",
+        detected_by_credential=True,
+    ),
+    ProviderCatalogEntry(
+        "commandcode", "Command Code", ("commandcode", "command-code"),
+        ("~/.commandcode",),
+        ("session", "weekly"),
+        "weekly", "#f97316",
+    ),
+    ProviderCatalogEntry(
+        "tokenharbor", "Token Harbor", (),
+        (),
+        ("weekly",),
+        "weekly", "#0ea5e9",
+        detected_by_credential=True,
     ),
 )
 

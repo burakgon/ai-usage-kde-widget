@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
-from typing import Optional
+from typing import ClassVar, Iterable, Optional
 
 
 class ProviderStatus(str, Enum):
@@ -45,6 +45,37 @@ class UsageWindow:
     kind: str
     used_percent: float
     resets_at: Optional[datetime]
+    # When the window began: the provider's own start, or its reset minus the
+    # window's known length.
+    starts_at: Optional[datetime] = None
+
+    # The share of a window that has to pass before its pace is trusted.
+    MINIMUM_ELAPSED_FRACTION: ClassVar[float] = 0.1
+    # A window this long or longer has no forecast. The pace is the average
+    # since the window started, which is the pace of the work only while the
+    # window fits in one sitting. Over a week or a month, nights and days off
+    # slow the average and still count as time left.
+    FORECAST_LENGTH_LIMIT: ClassVar[timedelta] = timedelta(hours=24)
+
+    def projected_exhaustion(self, measured_at: datetime) -> Optional[datetime]:
+        """When a session runs out at its average pace since it started.
+
+        Measured when ``used_percent`` was read. ``None`` unless that moment
+        comes before the reset, and for every window of a day or longer.
+        """
+        start, reset, used = self.starts_at, self.resets_at, self.used_percent
+        if start is None or reset is None:
+            return None
+        if not 0 < used < 100 or not start < measured_at < reset:
+            return None
+        length = reset - start
+        if length >= self.FORECAST_LENGTH_LIMIT:
+            return None
+        elapsed = measured_at - start
+        if elapsed < length * self.MINIMUM_ELAPSED_FRACTION:
+            return None
+        exhaustion = measured_at + elapsed * ((100 - used) / used)
+        return exhaustion if exhaustion < reset else None
 
 
 @dataclass
@@ -96,6 +127,51 @@ class BillingUsage:
 
 
 @dataclass
+class UsageResets:
+    """Banked usage-limit resets the provider granted the account.
+
+    Read-only: AI Usage never redeems them. ``expirations`` holds the known
+    expiration of each available reset, soonest first, and fewer entries
+    than ``available_count`` when the provider omits some details.
+    """
+
+    available_count: int
+    expirations: tuple[datetime, ...] = ()
+    # A short one-way tag of the account the resets belong to, so a cached
+    # expiration list is never applied to another account.
+    account: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        self.available_count = max(int(self.available_count), 0)
+        self.expirations = tuple(sorted(self.expirations)[: self.available_count])
+
+    @property
+    def next_expiration(self) -> Optional[datetime]:
+        return self.expirations[0] if self.expirations else None
+
+    def active(self, now: datetime) -> "UsageResets":
+        """The resets still usable at ``now``."""
+        expired = sum(1 for expiration in self.expirations if expiration <= now)
+        return UsageResets(
+            self.available_count - expired,
+            tuple(expiration for expiration in self.expirations if expiration > now),
+            self.account,
+        )
+
+
+@dataclass
+class ResetDetail:
+    """The optional, rarely read source of reset expirations.
+
+    Present only when the helper read it during this run, so the widget can
+    keep it in memory between the plain reads.
+    """
+
+    source: str
+    resets: Optional[UsageResets]
+
+
+@dataclass
 class ProviderUsage:
     provider_id: str
     display_name: str
@@ -108,6 +184,8 @@ class ProviderUsage:
     billing_usage: Optional[BillingUsage] = None
     last_updated: Optional[datetime] = None
     retry_at: Optional[datetime] = None
+    resets: Optional[UsageResets] = None
+    reset_detail: Optional[ResetDetail] = None
 
     def session_percent(self) -> Optional[float]:
         for w in self.windows:
@@ -124,4 +202,18 @@ class ProviderUsage:
                 if self.billing_usage.kind == "flex_credit_balance"
                 else "extra_usage"
             )
+        if self.resets is not None:
+            metrics.append("resets")
         return list(dict.fromkeys(metrics))
+
+
+def unique_windows(windows: Iterable[UsageWindow]) -> list[UsageWindow]:
+    """Keep the first window of each kind."""
+    seen: set[str] = set()
+    result = []
+    for window in windows:
+        if window.kind in seen:
+            continue
+        seen.add(window.kind)
+        result.append(window)
+    return result

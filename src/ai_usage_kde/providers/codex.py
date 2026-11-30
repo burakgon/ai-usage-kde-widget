@@ -7,18 +7,32 @@ from typing import Callable, Optional
 
 from ..core.auth import CodexAuthStore, CodexCredentials
 from ..core.http import HttpResponse, http_get, http_post_form
-from ..core.model import BillingUsage, FailureKind, ProviderStatus, ProviderUsage, UsageWindow
+from ..core.model import (
+    BillingUsage,
+    FailureKind,
+    ProviderStatus,
+    ProviderUsage,
+    ResetDetail,
+    UsageResets,
+    UsageWindow,
+)
 from ..core.parsing import (
+    account_tag,
     non_empty,
     number,
     provider_datetime,
     retry_datetime,
     title_case_identifier,
+    window_start,
 )
 from .base import errored, rate_limited, unauthenticated
 
 
 USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+# Each banked rate-limit reset with its expiration. The usage response carries
+# only their count. Read-only: nothing is redeemed.
+RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+USER_AGENT = "AIUsage"
 REFRESH_URL = "https://auth.openai.com/oauth/token"
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 ICON = "provider-codex.svg"
@@ -27,16 +41,71 @@ PROVIDER_ID = "codex"
 CREDIT_USD_RATE = 0.04
 
 
+_PLAN_NAMES = {
+    # OpenAI's published Pro plan names.
+    "prolite": "Pro 100",
+    "pro": "Pro 200",
+    "promax": "Pro 500",
+    "self_serve_business_prolite": "Business Premium",
+}
+
+
 def _plan_label(plan_type) -> Optional[str]:
     raw = non_empty(plan_type)
     if raw is None:
         return None
-    lowered = raw.lower()
-    if lowered == "prolite":
-        return "Pro 5x"
-    if lowered == "pro":
-        return "Pro 20x"
-    return title_case_identifier(raw)
+    return _PLAN_NAMES.get(raw.lower()) or title_case_identifier(raw)
+
+
+def available_reset_count(source) -> Optional[int]:
+    if not isinstance(source, dict):
+        return None
+    count = number(source.get("available_count"))
+    if count is None or count < 0 or count >= 2**31 - 1:
+        return None
+    return math.floor(count)
+
+
+def embedded_reset_count(body) -> Optional[int]:
+    """The count of banked resets in a usage response, if it has one."""
+    if not isinstance(body, dict):
+        return None
+    return available_reset_count(body.get("rate_limit_reset_credits"))
+
+
+def parse_reset_credit_list(body) -> Optional[UsageResets]:
+    """The banked resets listed by Codex's reset-credits endpoint."""
+    count = available_reset_count(body)
+    if count is None:
+        return None
+    credits = body.get("credits") if isinstance(body.get("credits"), list) else []
+    expirations = []
+    for credit in credits:
+        if not isinstance(credit, dict):
+            continue
+        status = non_empty(credit.get("status"))
+        if status is not None and status != "available":
+            continue
+        if (expiration := provider_datetime(credit.get("expires_at"))) is not None:
+            expirations.append(expiration)
+    return UsageResets(count, tuple(expirations))
+
+
+def combined_resets(
+    embedded_count: Optional[int],
+    listed: Optional[UsageResets],
+    account: Optional[str],
+) -> Optional[UsageResets]:
+    """The usage count is current on every read; the list, read less often,
+    supplies expirations only while it agrees with that count."""
+    count = embedded_count if embedded_count is not None else (
+        listed.available_count if listed is not None else None
+    )
+    if count is None:
+        return None
+    if listed is None or listed.available_count != count:
+        return UsageResets(count, (), account)
+    return UsageResets(count, listed.expirations, account)
 
 
 class CodexProvider:
@@ -51,6 +120,7 @@ class CodexProvider:
         auth_store: Optional[CodexAuthStore] = None,
         now: Optional[Callable[[], datetime]] = None,
         allow_keyring: bool = False,
+        read_reset_list: bool = False,
     ):
         if creds is None:
             self._credentials: list[CodexCredentials] = []
@@ -63,6 +133,7 @@ class CodexProvider:
         self._auth_store = auth_store or CodexAuthStore(now=now)
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._allow_keyring = allow_keyring
+        self._read_reset_list = read_reset_list
 
     def is_configured(self) -> bool:
         return bool(self._credentials)
@@ -187,7 +258,39 @@ class CodexProvider:
                 FailureKind.INVALID_RESPONSE,
             )
 
-        return self._map(response, data)
+        listed = None
+        detail_read = False
+        if self._read_reset_list and (embedded_reset_count(data) or 0) > 0:
+            listed = self._fetch_reset_list(state.access_token, state.account_id)
+            detail_read = True
+        return self._map(
+            response,
+            data,
+            account_id=state.account_id,
+            listed=listed,
+            detail_read=detail_read,
+        )
+
+    def _fetch_reset_list(
+        self,
+        access_token: str,
+        account_id: str,
+    ) -> Optional[UsageResets]:
+        headers = self._headers(access_token, account_id)
+        # The extra headers mirror the Codex desktop app, which this endpoint
+        # expects.
+        headers["OpenAI-Beta"] = "codex-1"
+        headers["originator"] = "Codex Desktop"
+        try:
+            response = self._get(RESET_CREDITS_URL, headers=headers)
+        except Exception:
+            return None
+        if not 200 <= response.status < 300:
+            return None
+        try:
+            return parse_reset_credit_list(response.json())
+        except (ValueError, UnicodeDecodeError):
+            return None
 
     def _refresh(
         self,
@@ -308,23 +411,35 @@ class CodexProvider:
         access_token: str,
         account_id: str,
     ) -> tuple[Optional[HttpResponse], Optional[ProviderUsage]]:
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "Accept": "application/json",
-            "User-Agent": "AIUsage/0.1",
-        }
-        if account_id:
-            headers["ChatGPT-Account-Id"] = account_id
         try:
-            return self._get(USAGE_URL, headers=headers), None
+            return self._get(USAGE_URL, headers=self._headers(access_token, account_id)), None
         except Exception:
             return None, errored(PROVIDER_ID, DISPLAY, ICON, "Codex could not be reached.")
 
-    def _map(self, response: HttpResponse, data: dict) -> ProviderUsage:
+    @staticmethod
+    def _headers(access_token: str, account_id: str) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        }
+        if account_id:
+            headers["ChatGPT-Account-Id"] = account_id
+        return headers
+
+    def _map(
+        self,
+        response: HttpResponse,
+        data: dict,
+        *,
+        account_id: str = "",
+        listed: Optional[UsageResets] = None,
+        detail_read: bool = False,
+    ) -> ProviderUsage:
         windows = self._classify(
             data.get("rate_limit"),
             kinds=("session", "weekly"),
-            captions=("Session · 5h", "Weekly · 7d"),
+            captions=("Session", "Weekly"),
             header_percents=(
                 number(response.header("x-codex-primary-used-percent")),
                 number(response.header("x-codex-secondary-used-percent")),
@@ -345,6 +460,7 @@ class CodexProvider:
                 break
 
         billing_usage = self._billing_usage(response, data)
+        tag = account_tag(account_id)
         return ProviderUsage(
             provider_id=PROVIDER_ID,
             display_name=DISPLAY,
@@ -356,6 +472,17 @@ class CodexProvider:
             billing_usage=billing_usage,
             last_updated=self._utc_now(),
             retry_at=None,
+            resets=combined_resets(embedded_reset_count(data), listed, tag),
+            reset_detail=(
+                ResetDetail(
+                    "codex_list",
+                    UsageResets(listed.available_count, listed.expirations, tag)
+                    if listed is not None
+                    else None,
+                )
+                if detail_read
+                else None
+            ),
         )
 
     def _classify(
@@ -407,11 +534,18 @@ class CodexProvider:
             if candidate is None or candidate[1] is None:
                 continue
             obj, used, _ = candidate
+            reset = self._reset_date(obj)
+            length = number(obj.get("limit_window_seconds"))
             windows.append(UsageWindow(
                 caption=caption,
                 kind=output_kind,
                 used_percent=used,
-                resets_at=self._reset_date(obj),
+                resets_at=reset,
+                starts_at=(
+                    window_start(reset, timedelta(seconds=length))
+                    if length is not None
+                    else None
+                ),
             ))
         return windows
 
@@ -446,12 +580,15 @@ class CodexProvider:
         response: HttpResponse,
         data: dict,
     ) -> Optional[BillingUsage]:
-        remaining = None
+        """An account without credits shows no Credits row rather than $0."""
         credits = data.get("credits")
-        if isinstance(credits, dict):
-            remaining = number(credits.get("balance"))
-            if remaining is None and credits.get("has_credits") is False:
-                remaining = 0.0
+        credits = credits if isinstance(credits, dict) else {}
+        has_credits = credits.get("has_credits")
+        if not isinstance(has_credits, bool):
+            has_credits = _header_boolean(response.header("x-codex-credits-has-credits"))
+        if has_credits is False:
+            return None
+        remaining = number(credits.get("balance"))
         if remaining is None:
             remaining = number(response.header("x-codex-credits-balance"))
         if remaining is None:
@@ -467,3 +604,12 @@ class CodexProvider:
         if value.tzinfo is None:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
+
+
+def _header_boolean(value: Optional[str]) -> Optional[bool]:
+    cleaned = (value or "").strip().lower()
+    if cleaned in ("true", "1"):
+        return True
+    if cleaned in ("false", "0"):
+        return False
+    return None

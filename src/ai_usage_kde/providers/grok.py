@@ -10,9 +10,18 @@ from typing import Callable, Optional
 from ..core.environment import LoginShellEnvironment
 from ..core.http import HttpResponse, http_get, http_post_form
 from ..core.model import FailureKind, ProviderStatus, ProviderUsage, UsageWindow
-from ..core.parsing import jwt_expiration, non_empty, number, provider_datetime
+from ..core.parsing import (
+    clamp_percent,
+    iso_z,
+    jwt_expiration,
+    non_empty,
+    number,
+    provider_datetime,
+    retry_datetime,
+    window_start,
+)
 from ..core.storage import atomic_write_private
-from .base import errored, unauthenticated
+from .base import errored, rate_limited, unauthenticated
 
 
 PROVIDER_ID = "grok"
@@ -23,6 +32,7 @@ SETTINGS_URL = "https://cli-chat-proxy.grok.com/v1/settings"
 REFRESH_URL = "https://auth.x.ai/oauth2/token"
 DEFAULT_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828"
 WEEKLY_PERIOD = "USAGE_PERIOD_TYPE_WEEKLY"
+_REFRESHED_FIELDS = ("key", "refresh_token", "id_token", "expires_at")
 
 
 @dataclass
@@ -70,19 +80,39 @@ class GrokAuthStore:
                 ))
         return candidates
 
-    def save(self, credentials: GrokCredentials) -> bool:
-        document = copy.deepcopy(credentials.document)
-        document[credentials.entry_key] = credentials.entry
+    def save(self, credentials: GrokCredentials) -> Optional[str]:
+        """Merge the refreshed token fields into the stored entry.
+
+        The file is read again first, and only this entry's refreshed fields
+        are written; other entries and unknown fields are kept. Returns an
+        error message when nothing could be written.
+        """
+        path = credentials.path
+        try:
+            current_text = path.read_text(encoding="utf-8")
+            current = json.loads(current_text)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return "Grok credentials could not be updated."
+        entry = current.get(credentials.entry_key) if isinstance(current, dict) else None
+        original = credentials.document.get(credentials.entry_key)
+        if not isinstance(entry, dict) or not isinstance(original, dict):
+            return "Grok credentials could not be updated."
+        # Grok renewed or replaced this login while the refresh was in flight.
+        if entry.get("key") != original.get("key") or entry.get(
+            "refresh_token"
+        ) != original.get("refresh_token"):
+            return "Grok login changed during refresh. Refresh again."
+        document = copy.deepcopy(current)
+        merged = document[credentials.entry_key]
+        for field in _REFRESHED_FIELDS:
+            if field in credentials.entry:
+                merged[field] = credentials.entry[field]
         serialized = json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False)
-        saved = atomic_write_private(
-            credentials.path,
-            serialized,
-            expected_text=credentials.raw_text,
-        )
-        if saved:
-            credentials.document = document
-            credentials.raw_text = serialized
-        return saved
+        if not atomic_write_private(path, serialized, expected_text=current_text):
+            return "Grok login changed during refresh. Refresh again."
+        credentials.document = document
+        credentials.raw_text = serialized
+        return None
 
     def expiration(self, credentials: GrokCredentials) -> Optional[datetime]:
         return (
@@ -223,12 +253,12 @@ class GrokProvider:
         access_token = non_empty(body.get("access_token")) if isinstance(body, dict) else None
         if not 200 <= response.status < 300 or access_token is None:
             return False, None
-        credentials.token = access_token
-        credentials.entry["key"] = access_token
+        entry = copy.deepcopy(credentials.entry)
+        entry["key"] = access_token
         if token := non_empty(body.get("refresh_token")):
-            credentials.entry["refresh_token"] = token
+            entry["refresh_token"] = token
         if token := non_empty(body.get("id_token")):
-            credentials.entry["id_token"] = token
+            entry["id_token"] = token
         expires_in = number(body.get("expires_in"))
         expiration = (
             self._utc_now() + timedelta(seconds=expires_in)
@@ -236,13 +266,25 @@ class GrokProvider:
             else jwt_expiration(access_token)
         )
         if expiration:
-            credentials.entry["expires_at"] = expiration.isoformat()
-        if not self._auth.save(credentials):
+            entry["expires_at"] = iso_z(expiration)
+        updated = GrokCredentials(
+            credentials.document,
+            credentials.entry_key,
+            entry,
+            access_token,
+            credentials.path,
+            credentials.raw_text,
+        )
+        if message := self._auth.save(updated):
             return False, errored(
                 PROVIDER_ID, DISPLAY, ICON,
-                "Grok credentials could not be updated.",
+                message,
                 FailureKind.STORAGE,
             )
+        credentials.document = updated.document
+        credentials.raw_text = updated.raw_text
+        credentials.entry = entry
+        credentials.token = access_token
         return True, None
 
     @staticmethod
@@ -251,6 +293,24 @@ class GrokProvider:
         plan_response: Optional[HttpResponse],
         now: datetime,
     ) -> ProviderUsage:
+        if response.status == 412:
+            try:
+                body = response.json()
+            except (ValueError, UnicodeDecodeError):
+                body = None
+            error = non_empty(body.get("error")) if isinstance(body, dict) else None
+            if error and "no personal team" in error.lower():
+                return errored(
+                    PROVIDER_ID, DISPLAY, ICON,
+                    "Grok team accounts have no personal quota.",
+                    FailureKind.INVALID_RESPONSE,
+                )
+        if response.status == 429:
+            return rate_limited(
+                PROVIDER_ID, DISPLAY, ICON,
+                "Grok is rate limited. Try again later.",
+                retry_datetime(response.header("retry-after"), now),
+            )
         if not 200 <= response.status < 300:
             return errored(
                 PROVIDER_ID, DISPLAY, ICON,
@@ -277,8 +337,9 @@ class GrokProvider:
             windows.append(UsageWindow(
                 "Weekly",
                 "weekly",
-                min(max(used if used is not None else 0, 0), 100),
+                clamp_percent(used if used is not None else 0),
                 reset,
+                provider_datetime(period.get("start")) or window_start(reset, timedelta(days=7)),
             ))
         if not windows:
             return errored(

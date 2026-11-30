@@ -64,7 +64,7 @@ def test_codex_fetch_maps_windows_plan_and_flex_balance():
     ).fetch()
 
     assert usage.status == ProviderStatus.OK
-    assert usage.plan == "Pro 20x"
+    assert usage.plan == "Pro 200"
     assert {window.kind: window.used_percent for window in usage.windows} == {
         "session": 67,
         "weekly": 31,
