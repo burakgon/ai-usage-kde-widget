@@ -97,6 +97,7 @@ Use `-u plasmoid` instead of `-i` when the package is already installed.
 ai-usage-kde --json
 ai-usage-kde --providers=claude,codex
 ai-usage-kde --providers=claude,codex --reset-details=claude,codex
+ai-usage-kde --providers=codex --login-tags=claude
 ai-usage-kde --catalog
 ai-usage-kde --check-update
 ```
@@ -106,7 +107,8 @@ status and failure classification, available metrics, quota windows with
 their start and any early run-out forecast, billing usage, banked resets, and
 reset or retry times. It never contains credentials. `--reset-details` lets
 the widget read Claude's reset grants and the Codex reset list, which it asks
-for at most hourly.
+for at most hourly. `--login-tags=claude` reports a tag that changes when
+Claude Code's stored login does, without contacting Anthropic.
 
 ## Requirements
 

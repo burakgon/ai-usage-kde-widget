@@ -12,6 +12,7 @@ from ..core.auth import (
     CLAUDE_REFRESH_URL,
     ClaudeAuthStore,
     ClaudeCredentials,
+    SaveResult,
 )
 from ..core.http import HttpResponse, http_get, http_post_json
 from ..core.model import (
@@ -303,6 +304,10 @@ class ClaudeProvider:
             return None, errored(PROVIDER_ID, DISPLAY, ICON, "Claude could not be reached.")
 
         if response.status in (400, 401):
+            # Claude Code renewed the login meanwhile, so this refresh token
+            # was already spent: read the stored login again instead.
+            if credentials.source is not None and not self._auth_store.is_current(credentials):
+                raise _CredentialsChanged()
             code = None
             try:
                 body = response.json()
@@ -354,8 +359,16 @@ class ClaudeProvider:
                 else credentials.expires_at_ms
             ),
         )
-        if credentials.source is not None and not self._auth_store.save(updated):
-            raise _CredentialsChanged()
+        if credentials.source is not None:
+            saved = self._auth_store.save(updated)
+            if saved is SaveResult.CHANGED:
+                raise _CredentialsChanged()
+            if saved is not SaveResult.SAVED:
+                return None, errored(
+                    PROVIDER_ID, DISPLAY, ICON,
+                    "Claude's refreshed login could not be saved.",
+                    FailureKind.STORAGE,
+                )
         return updated, None
 
     def _send_usage(

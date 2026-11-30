@@ -29,13 +29,20 @@ KCM.ScrollViewKCM {
     property bool cfg_initialSetupCompleteDefault: false
 
     readonly property string version: "2.1.0"
-    property var catalogModel: Catalog.providers
-    property var installedProviderIds: []
-    property var providerResults: ({})
-    property bool statusLoaded: false
+    readonly property var catalogModel: Catalog.providers
+    // The widget's own readings, shared in memory. The page never runs a
+    // second helper: it could race the widget's token refreshes or skip a
+    // rate-limit wait.
+    readonly property var statusChannel: Plasmoid.internalAction("aiUsageStatus")
+    readonly property var widgetStatus: Logic.parseJson(
+        page.statusChannel ? page.statusChannel.summary : "", null
+    )
+    readonly property var installedProviderIds: page.widgetStatus ? page.widgetStatus.installed || [] : []
+    readonly property var providerResults: page.widgetStatus ? page.widgetStatus.states || {} : ({})
+    readonly property bool statusLoaded: !!page.widgetStatus && !!page.widgetStatus.loaded
+    readonly property bool checkingProviders: !!page.widgetStatus && !!page.widgetStatus.refreshing
     property var updateInfo: null
     property string updateMessage: ""
-    property bool checkingProviders: false
     property bool checkingUpdate: false
     readonly property var refreshChoices: [
         { value: 60, text: i18n("Every minute") },
@@ -170,6 +177,8 @@ KCM.ScrollViewKCM {
                 detail: ""
             }
         }
+        if (result.status === "stale")
+            return { text: i18nc("@info:status", "Showing the last reading"), icon: "data-warning", tone: "neutral", detail: result.error_message || "" }
         if (result.failure_kind === "authentication")
             return { text: i18nc("@info:status", "Not logged in"), icon: "user-offline-symbolic", tone: "neutral", detail: result.error_message || "" }
         if (result.failure_kind === "rate_limited")
@@ -193,10 +202,8 @@ KCM.ScrollViewKCM {
     }
 
     function refreshProviders() {
-        page.checkingProviders = true
-        providerSource.connectSource(
-            "python3 -m ai_usage_kde --json --providers=" + page.tracked().join(",")
-        )
+        if (page.statusChannel)
+            page.statusChannel.trigger()
     }
 
     function checkForUpdates() {
@@ -216,36 +223,10 @@ KCM.ScrollViewKCM {
         page.cfg_initialSetupComplete = true
         page.cfg_refreshInterval = page.refreshChoices[page.refreshIndex(page.cfg_refreshInterval)].value
         page.fillProviderModel()
-        Qt.callLater(page.refreshProviders)
     }
 
     ListModel {
         id: providerModel
-    }
-
-    Plasma5Support.DataSource {
-        id: providerSource
-        engine: "executable"
-        connectedSources: []
-        onNewData: (source, data) => {
-            providerSource.disconnectSource(source)
-            page.checkingProviders = false
-            try {
-                const payload = JSON.parse((data["stdout"] || "").toString())
-                if (payload.schema_version !== 2)
-                    throw new Error("schema")
-                if (payload.catalog && payload.catalog.length)
-                    page.catalogModel = payload.catalog
-                page.installedProviderIds = payload.installed_provider_ids || []
-                const results = {}
-                for (const provider of payload.providers || [])
-                    results[provider.provider_id] = provider
-                page.providerResults = results
-                page.statusLoaded = true
-            } catch (error) {
-                page.updateMessage = i18n("Could not read the status of your tools.")
-            }
-        }
     }
 
     Plasma5Support.DataSource {

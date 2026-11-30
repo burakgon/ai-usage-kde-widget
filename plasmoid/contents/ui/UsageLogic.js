@@ -84,6 +84,24 @@ function backoffMs(strikes) {
     return Math.min(300 * Math.pow(2, doublings), 3600) * 1000
 }
 
+// Ends a rate-limit wait whose stored login changed since it began: signing in
+// again starts a fresh budget. Waits that are over drop their tag.
+function cooldownsAfterLoginChanges(cooldowns, cooldownTags, tags, nowMs) {
+    const nextCooldowns = Object.assign({}, cooldowns)
+    const nextTags = Object.assign({}, cooldownTags)
+    const lifted = []
+    for (const providerId of Object.keys(nextTags)) {
+        if (!(Number(nextCooldowns[providerId] || 0) > nowMs)) {
+            delete nextTags[providerId]
+        } else if (tags[providerId] && tags[providerId] !== nextTags[providerId]) {
+            delete nextCooldowns[providerId]
+            delete nextTags[providerId]
+            lifted.push(providerId)
+        }
+    }
+    return { cooldowns: nextCooldowns, cooldownTags: nextTags, lifted: lifted }
+}
+
 function isClaudeGrantsReadDue(cache, nowMs) {
     return !cache || !(cache.checkedAt > 0) || nowMs - cache.checkedAt >= RESET_DETAIL_INTERVAL_MS
 }

@@ -141,6 +141,9 @@ PROVIDER_CATALOG = (
         "weekly", "#2563eb",
         detected_by_credential=True,
     ),
+    # The command-code package installs `cmd`, `commandcode`, and
+    # `command-code` together. `cmd` alone is too generic a name to count as
+    # Command Code, and the other two always come with it.
     ProviderCatalogEntry(
         "commandcode", "Command Code", ("commandcode", "command-code"),
         ("~/.commandcode",),

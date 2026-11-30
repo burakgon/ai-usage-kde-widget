@@ -19,7 +19,10 @@ successful reading in Plasma memory and mark it stale. `Retry-After` accepts
 seconds or an HTTP date, defaults to five minutes, and is honored for at most
 an hour. Cooldowns are held in Plasma memory and also apply to manual
 refreshes. Consecutive Claude rate limits wait at least five minutes, doubling
-up to an hour.
+up to an hour; a Claude wait ends early when its stored login file changes,
+since a new sign-in starts a fresh budget. The settings page reads the
+widget's own readings instead of starting a second helper, so it never races
+a token refresh or skips a wait.
 
 Each quota window carries its start: the provider's own where it reports one,
 otherwise the reset minus the window's known length (a calendar month for
@@ -52,7 +55,10 @@ A refreshed login is merged into the credentials document as it is stored
 when written, so Claude Code's MCP server logins beside it are kept. The write
 is abandoned when the stored login changed since it was read; the login is
 then read again once, and a second change ends the refresh as temporary. A
-reading is published only for the login that is still stored.
+refresh the server rejects is treated the same way when Claude Code stored a
+new login meanwhile. A write that fails is reported as a storage error rather
+than retried with a spent refresh token. A reading is published only for the
+login that is still stored.
 
 ## Codex
 
@@ -72,7 +78,9 @@ minutes once the counts differ, and never for another account. Plans read
 `Pro 100`, `Pro 200`, `Pro 500`, and `Business Premium`. With
 `has_credits: false` (or `x-codex-credits-has-credits: false`) no Credits row
 is shown. API-key-only documents are detected but cannot read ChatGPT
-subscription usage.
+subscription usage. When the server rejects a refresh because the Codex CLI
+already renewed the login, the renewed login is adopted; a write that fails
+is reported as a storage error.
 
 ## Cursor
 
@@ -125,7 +133,7 @@ CLI is asked instead. Only the current user's processes are inspected through
 `--csrf_token`, or `agy` with the `ANTIGRAVITY_CSRF_TOKEN` it hands to its
 children. Their own loopback listening ports are read from `/proc/<pid>/net`,
 and `RetrieveUserQuotaSummary` is called on `127.0.0.1` only, bypassing
-proxies. The listener's self-signed certificate is trusted only for that
+proxies and refusing redirects. The listener's self-signed certificate is trusted only for that
 loopback request.
 
 ## GitHub Copilot

@@ -463,6 +463,14 @@ class LocalEndpoint:
     csrf_token: Optional[str]
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """A loopback request never follows a redirect, so the CSRF token cannot
+    be sent anywhere but the listener it was read for."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def loopback_post(
     url: str,
     headers: dict[str, str],
@@ -481,6 +489,7 @@ def loopback_post(
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=context),
+        _RefuseRedirects(),
     )
     request = urllib.request.Request(
         url,

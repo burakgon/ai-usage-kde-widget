@@ -21,6 +21,8 @@ from .model import (
 SCHEMA_VERSION = 2
 # Providers whose banked resets come with a rarely read detail source.
 RESET_DETAIL_PROVIDERS = ("claude", "codex")
+# Providers whose rate-limit wait ends early when their stored login changes.
+LOGIN_TAG_PROVIDERS = ("claude",)
 
 
 def _utc_now() -> datetime:
@@ -104,11 +106,27 @@ def provider_dict(usage: ProviderUsage) -> dict:
     }
 
 
+def login_tags(
+    provider_ids: Iterable[str],
+    environment: Optional[LoginShellEnvironment] = None,
+) -> dict[str, str]:
+    """Short tags that change when a provider's stored login is rewritten."""
+    tags: dict[str, str] = {}
+    for provider_id in provider_ids:
+        if provider_id == "claude":
+            from .auth import ClaudeAuthStore
+
+            if (tag := ClaudeAuthStore(environment or LoginShellEnvironment()).login_tag()):
+                tags[provider_id] = tag
+    return tags
+
+
 def build_snapshot(
     usages: Iterable[ProviderUsage],
     *,
     installed_provider_ids: Optional[Iterable[str]] = None,
     generated_at: Optional[datetime] = None,
+    tags: Optional[dict[str, str]] = None,
 ) -> dict:
     usage_list = list(usages)
     installed = (
@@ -125,6 +143,7 @@ def build_snapshot(
             provider_id for provider_id in PROVIDER_IDS if provider_id in installed_set
         ],
         "providers": [provider_dict(usage) for usage in usage_list],
+        "login_tags": dict(tags or {}),
     }
 
 
@@ -204,6 +223,7 @@ def collect_snapshot(
     installed_provider_ids: Optional[set[str]] = None,
     availability_detector: Callable[..., set[str]] = detect_installed_providers,
     reset_details: Iterable[str] = (),
+    login_tag_providers: Iterable[str] = (),
 ) -> dict:
     """Detect, filter, and concurrently refresh tracked installed providers."""
     environment = environment or LoginShellEnvironment()
@@ -238,7 +258,12 @@ def collect_snapshot(
             usages = list(executor.map(_safe_fetch, provider_list))
     else:
         usages = [_safe_fetch(provider) for provider in provider_list]
-    return build_snapshot(usages, installed_provider_ids=installed)
+    # Read after the fetches, so a login a refresh just saved is the one tagged.
+    tags = login_tags(
+        (provider_id for provider_id in login_tag_providers if provider_id in installed),
+        environment,
+    )
+    return build_snapshot(usages, installed_provider_ids=installed, tags=tags)
 
 
 def catalog_snapshot() -> dict:

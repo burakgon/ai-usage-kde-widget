@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
-from ..core.auth import CodexAuthStore, CodexCredentials
+from ..core.auth import CodexAuthStore, CodexCredentials, SaveResult
 from ..core.http import HttpResponse, http_get, http_post_form
 from ..core.model import (
     BillingUsage,
@@ -321,6 +321,15 @@ class CodexProvider:
             return None, errored(PROVIDER_ID, DISPLAY, ICON, "Codex could not be reached.")
 
         if response.status in (400, 401):
+            # The Codex CLI renewed the login meanwhile, so this refresh token
+            # was already spent: adopt the login it stored instead.
+            live = self._auth_store.reload(credentials) if credentials.source is not None else None
+            if (
+                live is not None
+                and live.has_access_token
+                and live.refresh_token != credentials.refresh_token
+            ):
+                return live, None
             code = self._refresh_error_code(response)
             messages = {
                 "refresh_token_expired": "Session expired. Run `codex` to log in again.",
@@ -378,16 +387,23 @@ class CodexProvider:
             ) or credentials.id_token,
             last_refresh=self._utc_now().isoformat().replace("+00:00", "Z"),
         )
-        if credentials.source is not None and not self._auth_store.save(updated):
-            return (
-                None,
-                unauthenticated(
+        if credentials.source is not None:
+            saved = self._auth_store.save(updated)
+            if saved is SaveResult.CHANGED:
+                return None, unauthenticated(
                     PROVIDER_ID,
                     DISPLAY,
                     ICON,
                     "Codex login changed during refresh. Refresh again.",
-                ),
-            )
+                )
+            if saved is not SaveResult.SAVED:
+                return None, errored(
+                    PROVIDER_ID,
+                    DISPLAY,
+                    ICON,
+                    "Codex's refreshed login could not be saved.",
+                    FailureKind.STORAGE,
+                )
         return updated, None
 
     @staticmethod

@@ -38,6 +38,29 @@ TestCase {
         compare(Logic.backoffMs(9), 60 * 60 * 1000)
     }
 
+    function test_aNewSignInEndsARateLimitWait() {
+        const until = now + hour
+        const unchanged = Logic.cooldownsAfterLoginChanges(
+            { claude: until }, { claude: "tag-a" }, { claude: "tag-a" }, now)
+        compare(unchanged.lifted, [])
+        compare(unchanged.cooldowns.claude, until)
+
+        const signedIn = Logic.cooldownsAfterLoginChanges(
+            { claude: until, codex: until }, { claude: "tag-a" }, { claude: "tag-b" }, now)
+        compare(signedIn.lifted, ["claude"])
+        verify(signedIn.cooldowns.claude === undefined)
+        compare(signedIn.cooldowns.codex, until)
+        verify(signedIn.cooldownTags.claude === undefined)
+
+        // A wait that is over forgets its tag; a missing tag changes nothing.
+        const over = Logic.cooldownsAfterLoginChanges(
+            { claude: now - 1 }, { claude: "tag-a" }, { claude: "tag-b" }, now)
+        compare(over.lifted, [])
+        verify(over.cooldownTags.claude === undefined)
+        compare(Logic.cooldownsAfterLoginChanges(
+            { claude: until }, { claude: "tag-a" }, {}, now).lifted, [])
+    }
+
     function test_claudeGrantsAreReadAtMostHourly() {
         verify(Logic.isClaudeGrantsReadDue(null, now))
         verify(!Logic.isClaudeGrantsReadDue({ checkedAt: now - hour + 1000 }, now))

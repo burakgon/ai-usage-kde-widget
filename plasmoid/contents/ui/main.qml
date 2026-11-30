@@ -25,6 +25,9 @@ PlasmoidItem {
     // Banked-reset details read at most hourly, held in memory only.
     property var resetCaches: ({})
     property var pendingResetDetails: ({})
+    // The stored-login tag a Claude rate-limit wait started with. A new sign-in
+    // changes it and ends the wait, as it starts a fresh budget.
+    property var cooldownTags: ({})
     property bool hasData: false
     property string lastError: ""
     property date lastUpdate: new Date(0)
@@ -214,7 +217,11 @@ PlasmoidItem {
 
     function refresh() {
         const providerIds = activeProviderIds()
-        if (root.hasData && providerIds.length === 0)
+        const tagged = root.trackedProviders.indexOf("claude") >= 0 ? ["claude"] : []
+        const waitingForLogin = tagged.some(
+            providerId => Number(root.cooldownUntil[providerId] || 0) > Date.now()
+        )
+        if (root.hasData && providerIds.length === 0 && !waitingForLogin)
             return
         const details = Logic.dueResetDetails(
             providerIds,
@@ -225,6 +232,8 @@ PlasmoidItem {
         let command = "python3 -m ai_usage_kde --json --providers=" + providerIds.join(",")
         if (details.length > 0)
             command += " --reset-details=" + details.join(",")
+        if (tagged.length > 0)
+            command += " --login-tags=" + tagged.join(",")
         const pending = Object.assign({}, root.pendingResetDetails)
         pending[command] = details
         root.pendingResetDetails = pending
@@ -241,6 +250,8 @@ PlasmoidItem {
         const cooldowns = Object.assign({}, root.cooldownUntil)
         const strikes = Object.assign({}, root.rateLimitStrikes)
         const caches = Object.assign({}, root.resetCaches)
+        const cooldownTags = Object.assign({}, root.cooldownTags)
+        const tags = payload.login_tags || {}
 
         for (const result of payload.providers || []) {
             const current = Object.assign({}, result)
@@ -263,6 +274,7 @@ PlasmoidItem {
                 goods[providerId] = current
                 delete cooldowns[providerId]
                 delete strikes[providerId]
+                delete cooldownTags[providerId]
                 continue
             }
             if (current.failure_kind === "rate_limited") {
@@ -275,6 +287,8 @@ PlasmoidItem {
                 }
                 cooldowns[providerId] = retry
                 current.retry_at = new Date(retry).toISOString()
+                if (tags[providerId])
+                    cooldownTags[providerId] = tags[providerId]
             }
             const preserves = current.failure_kind === "transient"
                 || current.failure_kind === "rate_limited"
@@ -295,10 +309,15 @@ PlasmoidItem {
             }
         }
 
+        const waits = Logic.cooldownsAfterLoginChanges(cooldowns, cooldownTags, tags, nowMs)
+        for (const providerId of waits.lifted)
+            delete strikes[providerId]
+
         root.providerStates = states
         root.lastGoodProviders = goods
-        root.cooldownUntil = cooldowns
+        root.cooldownUntil = waits.cooldowns
         root.rateLimitStrikes = strikes
+        root.cooldownTags = waits.cooldownTags
         root.resetCaches = caches
         root.snapshot = {
             schema_version: 2,
@@ -311,6 +330,8 @@ PlasmoidItem {
         root.lastError = ""
         root.lastUpdate = new Date()
         root.now = Date.now()
+        if (waits.lifted.length > 0)
+            Qt.callLater(root.refresh)
     }
 
     function setUsageMode(mode) {
@@ -412,6 +433,22 @@ PlasmoidItem {
         onTriggered: root.checkForUpdates()
     }
 
+    // Shares these readings with the widget's settings page, in memory only, so
+    // the page never starts a second helper that could race this one or skip
+    // a rate-limit wait. Triggering it refreshes.
+    PlasmaCore.Action {
+        id: statusChannel
+        text: i18n("Refresh Now")
+        visible: false
+        property string summary: JSON.stringify({
+            loaded: root.hasData,
+            refreshing: root.refreshing,
+            installed: root.installedProviderIds,
+            states: root.providerStates
+        })
+        onTriggered: root.refresh()
+    }
+
     Timer {
         id: firstRunSettingsTimer
         interval: 1200
@@ -420,6 +457,7 @@ PlasmoidItem {
     }
 
     Component.onCompleted: {
+        Plasmoid.setInternalAction("aiUsageStatus", statusChannel)
         root.migrateConfiguration()
         if (Plasmoid.configuration.refreshInterval !== root.refreshInterval)
             Plasmoid.configuration.refreshInterval = root.refreshInterval

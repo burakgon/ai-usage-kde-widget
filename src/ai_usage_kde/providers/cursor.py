@@ -378,17 +378,17 @@ class CursorProvider:
             body = usage.json()
         except (ValueError, UnicodeDecodeError):
             body = None
-        plan_usage = body.get("planUsage") if isinstance(body, dict) else None
-        if isinstance(body, dict) and body.get("enabled") is False:
+        if not isinstance(body, dict):
+            return errored(
+                PROVIDER_ID, DISPLAY, ICON,
+                "Cursor returned unreadable usage data.",
+                FailureKind.INVALID_RESPONSE,
+            )
+        plan_usage = body.get("planUsage")
+        if body.get("enabled") is False or not isinstance(plan_usage, dict):
             return unauthenticated(
                 PROVIDER_ID, DISPLAY, ICON,
                 "No active Cursor subscription.",
-            )
-        if not isinstance(plan_usage, dict):
-            return errored(
-                PROVIDER_ID, DISPLAY, ICON,
-                "Cursor quota response changed.",
-                FailureKind.INVALID_RESPONSE,
             )
         reset = provider_datetime(body.get("billingCycleEnd"))
         start = provider_datetime(body.get("billingCycleStart")) or month_start(reset)
