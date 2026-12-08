@@ -35,15 +35,19 @@ PlasmoidItem {
     property string updateError: ""
     property bool updateChecking: false
     property bool refreshing: false
+    // A settings change waiting for the running refresh, which saves the
+    // shared reading with the settings it started with.
+    property bool shareQueued: false
     // Countdowns and forecasts are re-evaluated against this clock.
     property double now: Date.now()
 
-    readonly property string version: "2.1.0"
+    readonly property string version: "2.2.0"
     readonly property int refreshInterval: normalizedRefresh(
         Plasmoid.configuration.refreshInterval || 300
     )
     readonly property string usageMode:
         Plasmoid.configuration.usageMode === "used" ? "used" : "remaining"
+    readonly property bool usageSharing: Plasmoid.configuration.usageSharing === true
     readonly property var providerOrder: Logic.normalizedOrder(
         Logic.parseJson(Plasmoid.configuration.providerOrder, [])
     )
@@ -221,8 +225,13 @@ PlasmoidItem {
         const waitingForLogin = tagged.some(
             providerId => Number(root.cooldownUntil[providerId] || 0) > Date.now()
         )
-        if (root.hasData && providerIds.length === 0 && !waitingForLogin)
+        if (root.hasData && providerIds.length === 0 && !waitingForLogin) {
+            // Nothing to read now, as during a rate-limit wait. Saving the
+            // shared reading again still tells other apps the widget runs.
+            if (root.usageSharing)
+                root.syncShare()
             return
+        }
         const details = Logic.dueResetDetails(
             providerIds,
             root.resetCaches,
@@ -234,6 +243,8 @@ PlasmoidItem {
             command += " --reset-details=" + details.join(",")
         if (tagged.length > 0)
             command += " --login-tags=" + tagged.join(",")
+        if (root.usageSharing)
+            command += " --share" + root.shareArguments()
         const pending = Object.assign({}, root.pendingResetDetails)
         pending[command] = details
         root.pendingResetDetails = pending
@@ -275,6 +286,14 @@ PlasmoidItem {
                 delete cooldowns[providerId]
                 delete strikes[providerId]
                 delete cooldownTags[providerId]
+                // Claude's next read waits as a rate limit's does: for manual
+                // refreshes too, and a new sign-in ends the wait.
+                const nextRead = Logic.nextReadMs(providerId, nowMs)
+                if (nextRead > 0) {
+                    cooldowns[providerId] = nextRead
+                    if (tags[providerId])
+                        cooldownTags[providerId] = tags[providerId]
+                }
                 continue
             }
             if (current.failure_kind === "rate_limited") {
@@ -334,6 +353,41 @@ PlasmoidItem {
             Qt.callLater(root.refresh)
     }
 
+    // MARK: - Sharing
+
+    // The settings the helper saves the shared reading with. Readings never go
+    // on a command line, which other accounts can see: the helper carries them
+    // in the file itself.
+    function shareArguments() {
+        const order = root.providerOrder.filter(
+            providerId => root.trackedProviders.indexOf(providerId) >= 0
+        )
+        const panel = []
+        for (const providerId of order) {
+            if (root.panelProviders.indexOf(providerId) < 0)
+                continue
+            const metrics = root.selectedMetrics(providerId)
+            if (metrics.length > 0)
+                panel.push(providerId + ":" + metrics.join("+"))
+        }
+        return " --share-order=" + order.join(",")
+            + " --share-panel=" + panel.join(",")
+            + " --share-mode=" + (root.usageMode === "used" ? "used" : "left")
+            + " --share-interval=" + root.refreshInterval
+    }
+
+    // Saves the last reading again under the current settings, or removes it
+    // when sharing is off. Neither reads a login or uses the network.
+    function syncShare() {
+        if (root.refreshing) {
+            root.shareQueued = true
+            return
+        }
+        shareSource.connectSource(root.usageSharing
+            ? "python3 -m ai_usage_kde --share-only" + root.shareArguments()
+            : "python3 -m ai_usage_kde --share-remove")
+    }
+
     function setUsageMode(mode) {
         Plasmoid.configuration.usageMode = mode === "used" ? "used" : "remaining"
     }
@@ -389,7 +443,18 @@ PlasmoidItem {
                     ? errorText.split("\n").pop()
                     : i18n("The helper exited with code %1.", code)
             }
+            if (root.shareQueued && !root.refreshing) {
+                root.shareQueued = false
+                root.syncShare()
+            }
         }
+    }
+
+    Plasma5Support.DataSource {
+        id: shareSource
+        engine: "executable"
+        connectedSources: []
+        onNewData: (source, data) => shareSource.disconnectSource(source)
     }
 
     Plasma5Support.DataSource {
@@ -465,9 +530,23 @@ PlasmoidItem {
             Plasmoid.configuration.initialSetupComplete = true
             firstRunSettingsTimer.start()
         }
+        // A shared reading left by a session that ended with sharing on.
+        if (!root.usageSharing)
+            root.syncShare()
     }
 
     onTrackedProvidersChanged: root.refresh()
+    onUsageSharingChanged: {
+        if (root.usageSharing)
+            root.refresh()
+        else
+            root.syncShare()
+    }
+    onUsageModeChanged: if (root.usageSharing) Qt.callLater(root.syncShare)
+    onProviderOrderChanged: if (root.usageSharing) Qt.callLater(root.syncShare)
+    onPanelProvidersChanged: if (root.usageSharing) Qt.callLater(root.syncShare)
+    onConfiguredMetricsChanged: if (root.usageSharing) Qt.callLater(root.syncShare)
+    onRefreshIntervalChanged: if (root.usageSharing) Qt.callLater(root.syncShare)
     onExpandedChanged: {
         root.now = Date.now()
         if (root.expanded)

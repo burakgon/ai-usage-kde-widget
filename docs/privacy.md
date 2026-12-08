@@ -20,6 +20,21 @@ restarts. Session forecasts are worked out from the current reading alone. AI
 Usage does not read local chat transcripts and does not keep usage history.
 Resets are shown read-only and never redeemed.
 
+**Share with other apps** is the one exception to keeping readings in memory,
+and it's off until you turn it on. Then the helper also saves the latest
+reading to `~/.local/state/ai-usage/usage.json` after every refresh, so other
+apps can show it: limits, plans, spend, credits, banked resets and refresh
+errors, as documented in the menu bar app's
+[sharing guide](https://github.com/burakgon/ai-usage-menubar/blob/main/docs/sharing.md).
+It never holds a token, key, account ID or email. The folder is created with
+mode `0700` and the file with `0600`, and each save replaces it whole. Only the
+latest reading is kept: the file is how one run of the helper hands the last
+good reading to the next, so the widget never puts a reading on a command
+line, where other accounts could see it. A reading from before the computer
+last started is never carried over. Turning sharing off deletes the file. When
+Plasma quits, the file stays until the next session, and readers tell from
+its `generatedAt` that it stopped updating.
+
 Two providers need a derived access-token cache, because AI Usage must not
 write the token back to the tool's own store:
 

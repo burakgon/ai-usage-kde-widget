@@ -38,6 +38,12 @@ TestCase {
         compare(Logic.backoffMs(9), 60 * 60 * 1000)
     }
 
+    function test_claudeIsReadAtMostEveryFifteenMinutes() {
+        const now = Date.UTC(2027, 0, 15, 9, 0)
+        compare(Logic.nextReadMs("claude", now), now + 15 * 60 * 1000)
+        compare(Logic.nextReadMs("codex", now), 0)
+    }
+
     function test_aNewSignInEndsARateLimitWait() {
         const until = now + hour
         const unchanged = Logic.cooldownsAfterLoginChanges(
