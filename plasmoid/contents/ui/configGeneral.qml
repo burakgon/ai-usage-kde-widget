@@ -23,12 +23,14 @@ KCM.ScrollViewKCM {
     property string cfg_usageModeDefault: "remaining"
     property int cfg_refreshInterval: 300
     property int cfg_refreshIntervalDefault: 300
+    property bool cfg_usageSharing: false
+    property bool cfg_usageSharingDefault: false
     property int cfg_configSchemaVersion: 3
     property int cfg_configSchemaVersionDefault: 2
     property bool cfg_initialSetupComplete: false
     property bool cfg_initialSetupCompleteDefault: false
 
-    readonly property string version: "2.1.0"
+    readonly property string version: "2.2.0"
     readonly property var catalogModel: Catalog.providers
     // The widget's own readings, shared in memory. The page never runs a
     // second helper: it could race the widget's token refreshes or skip a
@@ -300,6 +302,20 @@ KCM.ScrollViewKCM {
                         model: page.refreshChoices
                         currentIndex: page.refreshIndex(page.cfg_refreshInterval)
                         onActivated: page.cfg_refreshInterval = currentValue
+                    }
+
+                    QQC2.CheckBox {
+                        Kirigami.FormData.label: i18n("Sharing:")
+                        text: i18n("Share with other apps")
+                        checked: page.cfg_usageSharing
+                        onToggled: page.cfg_usageSharing = checked
+                    }
+
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        text: i18n("Saves your limits to ~/.local/state/ai-usage/usage.json after every refresh, so terminals and other apps can show them. It never holds a sign-in token.")
+                        wrapMode: Text.WordWrap
+                        opacity: 0.7
                     }
 
                     QQC2.Label {

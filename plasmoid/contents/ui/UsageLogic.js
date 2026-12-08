@@ -84,6 +84,13 @@ function backoffMs(strikes) {
     return Math.min(300 * Math.pow(2, doublings), 3600) * 1000
 }
 
+// Anthropic answers frequent usage reads with an hour of 429s, so Claude is
+// read at most every 15 minutes, and other tools at every refresh. When a
+// tool read now may be read again, or 0 when it isn't paced.
+function nextReadMs(providerId, nowMs) {
+    return providerId === "claude" ? nowMs + 15 * 60 * 1000 : 0
+}
+
 // Ends a rate-limit wait whose stored login changed since it began: signing in
 // again starts a fresh budget. Waits that are over drop their tag.
 function cooldownsAfterLoginChanges(cooldowns, cooldownTags, tags, nowMs) {

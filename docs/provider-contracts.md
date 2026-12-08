@@ -20,7 +20,10 @@ seconds or an HTTP date, defaults to five minutes, and is honored for at most
 an hour. Cooldowns are held in Plasma memory and also apply to manual
 refreshes. Consecutive Claude rate limits wait at least five minutes, doubling
 up to an hour; a Claude wait ends early when its stored login file changes,
-since a new sign-in starts a fresh budget. The settings page reads the
+since a new sign-in starts a fresh budget. Claude is also read at most every
+15 minutes, since Anthropic answers frequent reads with up to an hour of
+`429`s: refreshes in between keep the last reading, unmarked, and that wait
+ends on a new sign-in too. The settings page reads the
 widget's own readings instead of starting a second helper, so it never races
 a token refresh or skips a wait.
 

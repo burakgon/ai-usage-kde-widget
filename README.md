@@ -70,6 +70,21 @@ Fresh installs track every tool, show Claude Code and Codex in the panel with
 their weekly limits, display what is left, and refresh every five minutes.
 Updates that add a tool start tracking it once; tools you turned off stay off.
 
+## Share with other apps
+
+Turn on **Share with other apps** in Settings and the widget saves what it
+shows to `~/.local/state/ai-usage/usage.json` after every refresh, readable by
+your user only and without any sign-in token. Shell prompts, status bars and
+terminals can show your limits from it without touching your logins. It's off
+until you turn it on, and turning it off deletes the file.
+
+The file uses the format of the
+[AI Usage menu bar app](https://github.com/burakgon/ai-usage-menubar), so one
+reader works on both, documented in its
+[sharing guide](https://github.com/burakgon/ai-usage-menubar/blob/main/docs/sharing.md).
+Its [Herdr](https://herdr.dev) mod shows the limits of whichever computer the
+selected space runs on, this one included.
+
 ## Install
 
 ```bash
@@ -100,6 +115,8 @@ ai-usage-kde --providers=claude,codex --reset-details=claude,codex
 ai-usage-kde --providers=codex --login-tags=claude
 ai-usage-kde --catalog
 ai-usage-kde --check-update
+ai-usage-kde --share-only --share-order=claude,codex --share-mode=used
+ai-usage-kde --share-remove
 ```
 
 The JSON v2 response includes the provider catalog, detected provider IDs,
@@ -109,6 +126,13 @@ reset or retry times. It never contains credentials. `--reset-details` lets
 the widget read Claude's reset grants and the Codex reset list, which it asks
 for at most hourly. `--login-tags=claude` reports a tag that changes when
 Claude Code's stored login does, without contacting Anthropic.
+
+With sharing on, the widget adds `--share` and its settings (`--share-order`,
+`--share-panel`, `--share-mode`, `--share-interval`) to each refresh, and the
+helper saves the shared file too; a failed save never changes the JSON it
+prints. `--share-only` saves the last reading again under new settings
+without reading a login or using the network, and `--share-remove` deletes
+it.
 
 ## Requirements
 
@@ -173,7 +197,9 @@ No. Resets are shown read-only. Redeem them in the provider's own app.
 
 No tokens, credential fingerprints, raw API responses, local transcripts, or
 usage history are printed or cached. Readings, reset details, and rate-limit
-cooldowns live only in the Plasma widget's memory. The only authentication
+cooldowns live only in the Plasma widget's memory, unless you turn on
+**Share with other apps**: then the latest reading is also saved for other
+apps, as described above. The only authentication
 caches AI Usage creates are short-lived access tokens it renewed itself for
 Antigravity and the Cursor CLI, stored with mode `0600` under
 `$XDG_CACHE_HOME/ai-usage-kde` and keyed to a one-way fingerprint of the
