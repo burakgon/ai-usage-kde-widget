@@ -277,6 +277,15 @@ def test_banked_resets_carry_forward_as_the_widget_resolves_them():
     assert _by_id(fifth)["codex"]["resets"] == {"available": 1, "expiresAt": []}
 
 
+def test_a_throttled_grants_read_keeps_the_banked_resets():
+    soon, later = NOW + 2 * HOUR, NOW + 48 * HOUR
+    grants = ResetDetail("claude_grants", UsageResets(2, (soon, later)))
+    first = share.document(SETTINGS, NOW, None, _snapshot(_claude(reset_detail=grants), _codex()))
+    throttled = ResetDetail("claude_grants_throttled", None)
+    second = share.document(SETTINGS, NOW, first, _snapshot(_claude(reset_detail=throttled), _codex()))
+    assert _by_id(second)["claude"]["resets"] == _by_id(first)["claude"]["resets"]
+
+
 def test_billing_is_whole_or_null():
     unbounded = _claude(billing_usage=BillingUsage.unbounded_spend(3.5, "USD"))
     contents = share.document(SETTINGS, NOW, None, _snapshot(unbounded, _codex()))

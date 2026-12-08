@@ -147,8 +147,13 @@ function updatedResetCache(providerId, cache, result, requested, nowMs) {
     if (providerId === "claude") {
         if (detail && detail.source === "claude_grants")
             return { checkedAt: nowMs, resets: detail.resets }
-        // A throttled grants read waits an hour; the next read stays plain.
-        if (requested && result && result.failure_kind === "rate_limited")
+        // A throttled grants read waits an hour and keeps what was known;
+        // the next reads stay plain. Either the whole read was limited, or
+        // the helper read the usage without the grants and marked whatever
+        // it returned.
+        const throttled = (result && result.failure_kind === "rate_limited")
+            || (detail && detail.source === "claude_grants_throttled")
+        if (requested && throttled)
             return Object.assign({}, cache || { resets: null }, { checkedAt: nowMs })
         return cache || null
     }

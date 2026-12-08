@@ -30,7 +30,7 @@ KCM.ScrollViewKCM {
     property bool cfg_initialSetupComplete: false
     property bool cfg_initialSetupCompleteDefault: false
 
-    readonly property string version: "2.2.0"
+    readonly property string version: "2.2.1"
     readonly property var catalogModel: Catalog.providers
     // The widget's own readings, shared in memory. The page never runs a
     // second helper: it could race the widget's token refreshes or skip a

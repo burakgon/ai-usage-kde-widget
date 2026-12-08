@@ -40,6 +40,9 @@ USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 # included. Anthropic throttles this variant when it is polled, so the widget
 # asks for it instead of the plain read at most once an hour.
 USAGE_WITH_RESET_GRANTS_URL = USAGE_URL + "?cedar_ember=1"
+# Marks a read whose grants Anthropic throttled. The usage was read again
+# without them, so the widget keeps the grants it had and asks again in an hour.
+GRANTS_THROTTLED = "claude_grants_throttled"
 # Anthropic shows reset grants only to a recent Claude Code on its CLI surface.
 CLAUDE_CODE_VERSION = "2.1.318"
 USER_AGENT = f"claude-cli/{CLAUDE_CODE_VERSION} (external, cli)"
@@ -148,11 +151,20 @@ class ClaudeProvider:
         self._auth_store = auth_store or ClaudeAuthStore()
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._read_reset_grants = read_reset_grants
+        self._grants_throttled = False
 
     def is_configured(self) -> bool:
         return self._creds is not None
 
     def fetch(self) -> ProviderUsage:
+        usage = self._fetch_reloading()
+        if self._grants_throttled and usage.reset_detail is None:
+            # Whatever followed the throttled grants read, the widget waits
+            # an hour before asking for them again.
+            return replace(usage, reset_detail=ResetDetail(GRANTS_THROTTLED, None))
+        return usage
+
+    def _fetch_reloading(self) -> ProviderUsage:
         if self._creds is None:
             return unauthenticated(
                 PROVIDER_ID,
@@ -274,7 +286,7 @@ class ClaudeProvider:
             data,
             credentials,
             self._utc_now(),
-            read_reset_grants=self._read_reset_grants,
+            read_reset_grants=self._reads_grants(),
         )
 
     def _refresh(
@@ -382,11 +394,24 @@ class ClaudeProvider:
             "anthropic-beta": "oauth-2025-04-20",
             "User-Agent": USER_AGENT,
         }
-        url = USAGE_WITH_RESET_GRANTS_URL if self._read_reset_grants else USAGE_URL
+        reads_grants = self._reads_grants()
         try:
-            return self._get(url, headers=headers), None
+            response = self._get(
+                USAGE_WITH_RESET_GRANTS_URL if reads_grants else USAGE_URL,
+                headers=headers,
+            )
+            if reads_grants and response.status == 429:
+                # Anthropic limits the grants read on its own. Postpone only
+                # the grants, and read the usage again without them; the
+                # rate limit counts only when this read is limited too.
+                self._grants_throttled = True
+                response = self._get(USAGE_URL, headers=headers)
+            return response, None
         except Exception:
             return None, errored(PROVIDER_ID, DISPLAY, ICON, "Claude could not be reached.")
+
+    def _reads_grants(self) -> bool:
+        return self._read_reset_grants and not self._grants_throttled
 
     @staticmethod
     def map(

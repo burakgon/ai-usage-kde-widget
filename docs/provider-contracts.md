@@ -40,8 +40,12 @@ way in, carries that moment as `exhausts_at`. Nothing is stored for it.
 - Usage: `GET https://api.anthropic.com/api/oauth/usage` with
   `User-Agent: claude-cli/2.1.318 (external, cli)`
 - Reset grants: at most once an hour the widget asks for
-  `?cedar_ember=1` instead of the plain read. A `429` on it postpones the next
-  grants read by an hour. `ineligible_reason` `surface` or `cli_version` is
+  `?cedar_ember=1` instead of the plain read. Anthropic limits this variant on
+  its own, so a `429` on it postpones only the grants by an hour: the helper
+  reads the usage again without them in the same run and marks its result
+  `claude_grants_throttled`, and the widget keeps the grants it had. Claude's
+  rate-limit wait starts only when that plain read is limited too.
+  `ineligible_reason` `surface` or `cli_version` is
   unknown, `no_grant` is a known zero; a grant counts `resets_left` until
   `ends_at`.
 - Refresh: `POST https://platform.claude.com/v1/oauth/token`

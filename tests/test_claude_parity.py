@@ -7,6 +7,7 @@ import pytest
 from conftest import fixture
 from ai_usage_kde.core.auth import ClaudeAuthStore, ClaudeCredentials
 from ai_usage_kde.core.model import FailureKind, ProviderStatus
+from ai_usage_kde.core.snapshot import provider_dict
 from ai_usage_kde.providers.claude import (
     USAGE_URL,
     USAGE_WITH_RESET_GRANTS_URL,
@@ -119,6 +120,70 @@ def test_reset_grants_are_read_only_when_the_widget_asks(tmp_path):
     assert detailed.reset_detail.source == "claude_grants"
     assert detailed.reset_detail.resets == detailed.resets
     assert "resets" in detailed.available_metrics
+
+
+# What the widget reads when a grants read was throttled. The QML test
+# feeds this exact object, so both suites pin one spelling.
+GRANTS_THROTTLED = {"source": "claude_grants_throttled", "resets": None}
+
+
+def grants_provider(credentials, store, getter, **options):
+    return ClaudeProvider(
+        credentials,
+        getter=getter,
+        auth_store=store,
+        now=lambda: NOW,
+        read_reset_grants=True,
+        **options,
+    )
+
+
+def test_a_throttled_grants_read_falls_back_to_a_plain_read(tmp_path):
+    credentials, store, _ = stored_credentials(tmp_path)
+    getter = Recorder(response({}, 429, {"Retry-After": "120"}), response(usage_body()))
+    usage = grants_provider(credentials, store, getter).fetch()
+    assert getter.urls == [USAGE_WITH_RESET_GRANTS_URL, USAGE_URL]
+    assert usage.status == ProviderStatus.OK
+    assert usage.failure_kind is None
+    assert [window.kind for window in usage.windows][:2] == ["session", "weekly"]
+    assert usage.resets is None
+    assert provider_dict(usage)["reset_detail"] == GRANTS_THROTTLED
+
+
+def test_a_throttled_plain_read_after_the_grants_still_waits(tmp_path):
+    credentials, store, _ = stored_credentials(tmp_path)
+    getter = Recorder(response({}, 429), response({}, 429, {"Retry-After": "120"}))
+    usage = grants_provider(credentials, store, getter).fetch()
+    assert getter.urls == [USAGE_WITH_RESET_GRANTS_URL, USAGE_URL]
+    assert usage.status == ProviderStatus.RATE_LIMITED
+    assert usage.failure_kind == FailureKind.RATE_LIMITED
+    assert usage.retry_at == NOW + timedelta(seconds=120)
+    assert provider_dict(usage)["reset_detail"] == GRANTS_THROTTLED
+
+
+def test_the_read_after_a_refresh_stays_plain_once_the_grants_were_throttled(tmp_path):
+    credentials, store, _ = stored_credentials(tmp_path)
+    getter = Recorder(response({}, 429), response({}, 401), response(usage_body()))
+    poster = Recorder(response({
+        "access_token": "fresh-access",
+        "refresh_token": "fresh-refresh",
+        "expires_in": 3600,
+    }))
+    usage = grants_provider(credentials, store, getter, json_poster=poster).fetch()
+    assert getter.urls == [USAGE_WITH_RESET_GRANTS_URL, USAGE_URL, USAGE_URL]
+    assert len(poster.calls) == 1
+    assert usage.status == ProviderStatus.OK
+    assert provider_dict(usage)["reset_detail"] == GRANTS_THROTTLED
+
+
+def test_a_failure_after_a_throttled_grants_read_still_postpones_them(tmp_path):
+    credentials, store, _ = stored_credentials(tmp_path)
+    getter = Recorder(response({}, 429), OSError("offline"))
+    usage = grants_provider(credentials, store, getter).fetch()
+    assert getter.urls == [USAGE_WITH_RESET_GRANTS_URL, USAGE_URL]
+    assert usage.status == ProviderStatus.ERROR
+    assert usage.failure_kind == FailureKind.TRANSIENT
+    assert provider_dict(usage)["reset_detail"] == GRANTS_THROTTLED
 
 
 def test_windows_carry_their_start_for_the_pace_forecast(tmp_path):

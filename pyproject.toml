@@ -1,6 +1,6 @@
 [project]
 name = "ai-usage-kde"
-version = "2.2.0"
+version = "2.2.1"
 description = "Native KDE Plasma 6 widget showing AI coding subscription usage"
 requires-python = ">=3.11"
 # PySide6 is provided by the system package (pacman), intentionally NOT a pip dep.
