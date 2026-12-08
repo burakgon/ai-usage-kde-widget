@@ -41,7 +41,7 @@ PlasmoidItem {
     // Countdowns and forecasts are re-evaluated against this clock.
     property double now: Date.now()
 
-    readonly property string version: "2.2.0"
+    readonly property string version: "2.2.1"
     readonly property int refreshInterval: normalizedRefresh(
         Plasmoid.configuration.refreshInterval || 300
     )

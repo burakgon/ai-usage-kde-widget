@@ -90,6 +90,26 @@ TestCase {
         compare(Logic.resolvedResets("claude", { resets: null }, unknown), null)
     }
 
+    function test_throttledGrantsReadKeepsTheGrantsAndWaitsAnHour() {
+        const grants = { available_count: 2, expirations: [iso(2 * hour)] }
+        const cache = { checkedAt: now - 2 * hour, resets: grants }
+        // The helper read the usage without the grants and marked whatever
+        // it returned, so the mark counts with any status.
+        const mark = { source: "claude_grants_throttled", resets: null }
+        const results = [
+            { status: "ok", resets: null, reset_detail: mark },
+            { status: "error", failure_kind: "transient", reset_detail: mark }
+        ]
+        for (let i = 0; i < results.length; i++) {
+            const kept = Logic.updatedResetCache("claude", cache, results[i], true, now)
+            compare(kept.checkedAt, now)
+            compare(kept.resets, grants)
+            compare(Logic.resolvedResets("claude", results[i], kept), grants)
+            compare(Logic.dueResetDetails(["claude"], { claude: kept }, {}, now + hour - 1000), [])
+            compare(Logic.dueResetDetails(["claude"], { claude: kept }, {}, now + hour), ["claude"])
+        }
+    }
+
     function test_codexListIsReadWhenItCanChange() {
         const latest = { available_count: 2, expirations: [], account: "a1" }
         verify(Logic.isCodexListReadDue(null, latest, now))
